@@ -133,9 +133,10 @@ ckb01_wifi_channel() (
 			fi
 		done
 	elif [ "$band" = 5g ]; then
-		# Prefer the locally measured low-latency CKB01 block; fall back to 36.
-		# All four non-DFS 80 MHz constituent channels must permit AP use.
-		for channel in 149 36; do
+		# Japan's 5 GHz Wi-Fi allocation ends at channel 140 (5730 MHz);
+		# channels 149-165 are US-only and invisible to JP clients.
+		# The non-DFS 80 MHz fallback is the W52 block 36-48.
+		for channel in 36; do
 			available=1
 			for delta in 0 4 8 12; do
 				part=$((channel + delta))
@@ -155,10 +156,8 @@ ckb01_wifi_5g_160() (
 	/HE Iftypes:/ { ap = 0 }
 	ap && /HE160\/5GHz/ { found = 1 }
 	END { exit !found }' "$info" || return 1
-	# Japan allows 160 MHz on the DFS block 100-128 (center 114).
-	iw reg get 2>/dev/null | awk '
-	/\(5490 - 5730 @ 160\)/ && /DFS/ { found = 1 }
-	END { exit !found }' || return 1
+	# Japan allows 160 MHz on the DFS block 100-128 (center 114); the
+	# setup service sets JP regulatory before probing the PHY.
 	for part in 100 104 108 112 116 120 124 128; do
 		awk -v chan="[$part]" -v freq="$((5000 + part * 5))" '
 		$1 == "*" && $2 == freq && $3 == "MHz" && $4 == chan &&
@@ -207,7 +206,7 @@ ckb01_wifi_configure_radio() (
 				channel=$(ckb01_wifi_channel "$band" "$info") || {
 					echo "$band: no usable non-DFS channel/block" >&2; return 1;
 				}
-				htmode=HE80; radar=1
+				htmode=HE80; radar=0
 			fi
 			ssid=Air5-5G ;;
 		*) return 1 ;;

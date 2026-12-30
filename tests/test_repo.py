@@ -95,9 +95,11 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("set wireless.$radio.country='JP'", s)
         self.assertIn("set wireless.$radio.background_radar='$radar'", s)
         self.assertIn("ckb01_wifi_5g_160", s)
-        self.assertIn(r"\(5490 - 5730 @ 160\)", s)
+        self.assertIn(r"HE160\/5GHz", s)
+        self.assertIn("for channel in 36; do", s)
+        self.assertNotIn("for channel in 149 36; do", s)
         self.assertIn("channel=100; htmode=HE160; radar=0", s)
-        self.assertIn("htmode=HE80; radar=1", s)
+        self.assertIn("htmode=HE80; radar=0", s)
         self.assertIn("iw reg set JP", read("files/usr/sbin/ckb01-wifi-setup"))
 
     def test_background_cac_kernel_patches(self):
