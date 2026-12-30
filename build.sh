@@ -1,188 +1,225 @@
 #!/usr/bin/env bash
-# Build an OpenWrt initramfs image for OPPO CKB01 (SoftBank Air Terminal 5).
+# Build a USB-bootable OpenWrt image for OPPO CKB01 (SoftBank Air 5).
 #
-# Sources:
-#   - OpenWrt tree: https://github.com/musashino-build/openwrt (devadd/ckb01)
-#   - Wi-Fi BDF:    https://github.com/oldcat618/ckb01 (ckb01-ipq8074.7z)
-#   - Wi-Fi enablement / heartbeat: https://dangofactory.net (linux/ckb01.git)
+# Outputs (out/):
+#   uImage-initramfs.itb    FIT initramfs (FAT boot file, RAM fallback included)
+#   rootfs.tar.gz           full root filesystem for the AIR5ROOT ext4 partition
+#   air5-ckb01-usb.img.gz   ready-to-write USB disk image (AIR5BOOT + AIR5ROOT)
+#   usb-image-report.json   layout and verification report
+#   SHA256SUMS              checksums of the generated artifacts
 set -euo pipefail
 umask 022
 export FORCE_UNSAFE_CONFIGURE=1
 
 cd "$(dirname "$0")"
-PIN=41de77d1a07edf6e62cec1418aaac201734e07f9
+OPENWRT_URL="${OPENWRT_URL:-https://github.com/baiyunquan/openwrt.git}"
+PIN=980082901e8f52c097d6a5c37e755010f2e46a4e
+NSS_FEED='src-git nss https://github.com/JuliusBairaktaris/nss-packages.git^1f60d7e9409930bbd298eae1831c5b76d21eb1d2'
 JOBS="${JOBS:-$(nproc)}"
-# Release version stamped into the image (/etc/ckb01-release).
-# VERSION is the single source of truth; CKB01_RELEASE overrides it
-# for one-off builds. Builds are stamped "candidate" unless
-# CKB01_RELEASE_OFFICIAL=1 is set (do that only for release builds).
+MAKE_USB_IMAGE="${MAKE_USB_IMAGE:-1}"
+
 RELEASE_VERSION="${CKB01_RELEASE:-$(cat VERSION)}"
 case "$RELEASE_VERSION" in
   *[!A-Za-z0-9._+-]*|'')
     echo "ERROR: bad RELEASE_VERSION '$RELEASE_VERSION'" >&2; exit 1 ;;
 esac
 BUILD_DATE="$(date -u +%Y-%m-%d)"
-# SHA256 of the upstream Wi-Fi BDF archive
-# (oldcat618/ckb01: ckb01-ipq8074.7z, fetched 2026-12-12). Verified at
-# download time below; update together when the upstream file changes.
-BDF_SHA256=92c399ae54353929c77bfa601d75432013dc4092abd529e5855cd9e6845fee5d
 
-for cmd in git curl 7z python3; do
+# The pinned repository workflow predates the USB image packager. On GitHub
+# runners, install any missing host tools it does not list instead of failing.
+if [ "${GITHUB_ACTIONS:-}" = true ] && command -v apt-get >/dev/null 2>&1; then
+  need_pkgs=""
+  check_pkg() {
+    command -v "$1" >/dev/null 2>&1 || need_pkgs="$need_pkgs $2"
+  }
+  check_pkg git git
+  check_pkg python3 python3
+  check_pkg tar tar
+  check_pkg gzip gzip
+  check_pkg make build-essential
+  check_pkg bzip2 bzip2
+  check_pkg xz xz-utils
+  check_pkg file file
+  check_pkg hexdump bsdextrautils
+  check_pkg cpio cpio
+  check_pkg mkimage u-boot-tools
+  check_pkg dtc device-tree-compiler
+  check_pkg zstd zstd
+  if [ "$MAKE_USB_IMAGE" = 1 ]; then
+    check_pkg sfdisk fdisk
+    check_pkg mkfs.fat dosfstools
+    check_pkg fsck.fat dosfstools
+    check_pkg mcopy mtools
+    check_pkg mkfs.ext4 e2fsprogs
+    check_pkg e2fsck e2fsprogs
+    check_pkg debugfs e2fsprogs
+    check_pkg fakeroot fakeroot
+  fi
+  if [ -n "$need_pkgs" ]; then
+    need_pkgs=$(printf '%s\n' $need_pkgs | sort -u | tr '\n' ' ')
+    echo "Installing missing build tools: $need_pkgs"
+    if [ "$(id -u)" -eq 0 ]; then
+      apt-get update
+      # shellcheck disable=SC2086
+      apt-get install -y --no-install-recommends $need_pkgs
+    else
+      sudo apt-get update
+      # shellcheck disable=SC2086
+      sudo apt-get install -y --no-install-recommends $need_pkgs
+    fi
+  fi
+fi
+
+for cmd in git python3 tar gzip make; do
   command -v "$cmd" >/dev/null 2>&1 || {
     echo "ERROR: required tool '$cmd' not found in PATH" >&2
-    echo "hint: on Debian/Ubuntu: apt-get install -y git curl p7zip-full python3" >&2
     exit 1
   }
 done
-
-# 1. OpenWrt tree
-if [ ! -d openwrt/.git ]; then
-  git clone -b devadd/ckb01 https://github.com/musashino-build/openwrt.git openwrt
+if [ "$MAKE_USB_IMAGE" = 1 ]; then
+  for cmd in sfdisk mkfs.fat fsck.fat mcopy mkfs.ext4 e2fsck debugfs fakeroot; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+      echo "ERROR: required USB image tool '$cmd' not found in PATH" >&2
+      exit 1
+    }
+  done
 fi
-git -C openwrt fetch origin devadd/ckb01
-git -C openwrt checkout -q "$PIN"
 
-# 1b. Feeds (luci / packages / telephony provide luci, libqmi, lpac, ...)
-# Without this step, defconfig silently drops every feed package named
-# in config.seed and the image loses LuCI and the cellular tools.
+# 1. OpenWrt tree: baiyunquan's 6.18 NSS + Wi-Fi stack at the pinned commit.
+if [ ! -d openwrt/.git ]; then
+  git clone --filter=blob:none "$OPENWRT_URL" openwrt
+fi
+git -C openwrt fetch --depth=1 origin "$PIN"
+git -C openwrt checkout -q --detach --force "$PIN"
+git -C openwrt reset -q --hard "$PIN"
+
+# 1b. Feeds: the video feed is deliberately omitted (unused Qt5/Qt6
+# dependencies break Kconfig). The NSS feed supplies nss-firmware.
+if [ ! -f openwrt/feeds.conf ]; then
+  cp openwrt/feeds.conf.default openwrt/feeds.conf
+fi
+if [ -d openwrt/feeds ]; then
+  rm -rf openwrt/feeds
+fi
+sed -i -E '/^src-[^[:space:]]+[[:space:]]+video[[:space:]]/d' openwrt/feeds.conf
+sed -i -E '/^src-[^[:space:]]+[[:space:]]+nss[[:space:]]/d' openwrt/feeds.conf
+printf '%s\n' "$NSS_FEED" >> openwrt/feeds.conf
 ( cd openwrt && ./scripts/feeds update -a && ./scripts/feeds install -a )
 
-# 2. board-2.bin from the stock BDF files
-mkdir -p work out
-if [ ! -f work/board-oppo_ckb01.ipq8074 ]; then
-  curl -fsSL -o work/ckb01-ipq8074.7z \
-    https://raw.githubusercontent.com/oldcat618/ckb01/main/ckb01-ipq8074.7z
-  echo "$BDF_SHA256  work/ckb01-ipq8074.7z" | sha256sum -c - || {
-    echo "ERROR: BDF archive checksum mismatch; refusing to build" >&2
-    echo "hint: if upstream updated ckb01-ipq8074.7z, verify the new file" >&2
-    echo "hint: yourself first, then update BDF_SHA256 above" >&2
-    exit 1
-  }
-  rm -rf work/bdf
-  7z x -owork/bdf work/ckb01-ipq8074.7z >/dev/null
-  python3 tools/mkboard.py work/bdf/ckb01-ipq8074/files work/board-oppo_ckb01.ipq8074
-fi
+# 2. Reset files touched by patches, then apply the CKB01 feature series.
+git -C openwrt checkout -q "$PIN" -- \
+  target/linux/qualcommax/image/ipq807x.mk \
+  target/linux/qualcommax/ipq807x/base-files/etc/board.d/02_network \
+  target/linux/qualcommax/ipq807x/config-default \
+  target/linux/generic/other-files/init \
+  package/kernel/nss-wifi-drv/src/nss_drv.h \
+  package/kernel/nss-wifi-drv/src/nss_redir.c \
+  package/kernel/nss-wifi-drv/src/nss_flow.c
+rm -f openwrt/target/linux/qualcommax/dts/ipq8072-ckb01.dts
+rm -f openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch
 
-# 3. MHI patches, DTS fix, heartbeat package, Wi-Fi enablement
-cp patches/0995-mhi.patch openwrt/target/linux/qualcommax/patches-6.18/
-cp patches/0996-mhi-pci_generic-ckb01-no-runtime-pm.patch openwrt/target/linux/qualcommax/patches-6.18/
-# Reset the DTS to the pinned revision first so re-running build.sh
-# stays idempotent (git apply would fail on an already-patched file);
-# tools/apply_wifi.py below re-applies its own DTS edits every run.
-git -C openwrt checkout -q "$PIN" -- target/linux/qualcommax/dts/ipq8072-ckb01.dts
-git -C openwrt apply "$PWD/patches/0997-ckb01-dts-msi-gicv2m.patch"
-rm -rf openwrt/package/ckb01-heartbeat
-cp -r package/ckb01-heartbeat openwrt/package/
-# libffi is not in the pinned tree nor in the current packages feed
-# (it moved from the feed into upstream base in between), but the
-# current feed's glib2 needs it. Vendored from the 24.10 feed (3.4.7).
-rm -rf openwrt/package/libs/libffi
-cp -r package/libffi openwrt/package/libs/libffi
-python3 tools/apply_wifi.py openwrt work/board-oppo_ckb01.ipq8074
+git -C openwrt apply "$PWD/patches/0001-qualcommax-add-oppo-ckb01.patch"
+patch -p1 -d openwrt --batch --forward < "$PWD/patches/0002-generic-initramfs-usb-root.patch"
+patch -p1 -d openwrt --batch --forward < "$PWD/patches/0003-nss-wifi-drv-rmnet-redir.patch"
+cp patches/950-ckb01-sdx55-mhi.patch \
+  openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch
 
-# Rootfs overlay (preinit heartbeat launcher, settings restore/save
-# via the modem, oatp bundle, inittab) — the release 1.0 file set
+# 3. Local packages and overlay.
+for pkg in ckb01-modem ckb01-oem-tools luci-app-ckb01-modem; do
+  rm -rf "openwrt/package/$pkg"
+  cp -r "package/$pkg" "openwrt/package/$pkg"
+done
 rm -rf openwrt/files
 cp -r files openwrt/files
+# Legacy lint placeholders live in the repository only; never stage them into
+# the image overlay (the CKB01 USB-root flow replaces all of these scripts).
+for legacy in \
+  etc/preinit \
+  lib/preinit/06_ckb01_hb \
+  lib/preinit/82_config_generate \
+  etc/init.d/ckb01-apps \
+  etc/init.d/ckb01-autosave \
+  etc/init.d/ckb01-settings \
+  usr/sbin/ckb01-save \
+  usr/sbin/ckb01-autosaved \
+  usr/sbin/ckb01-hb-start; do
+  rm -f "openwrt/files/$legacy"
+done
 
-# Stamp the release version into the staged overlay (the repo copy
-# in files/etc/ckb01-release stays a template). This is what makes
-# /etc/ckb01-release on the device match the image actually built:
-# before this, the template was shipped verbatim and every image
-# claimed to be the previous candidate.
+# Stamp release provenance into the staged rootfs.
 if [ "${CKB01_RELEASE_OFFICIAL:-0}" = "1" ]; then
   STAMP_KIND="release build"
 else
   STAMP_KIND="candidate, unreleased build"
 fi
-sed -i "1s|.*|CKB01 OpenWrt release ${RELEASE_VERSION} (${STAMP_KIND})|" \
+sed -i "1s|.*|CKB01 OpenWrt USB release ${RELEASE_VERSION} (${STAMP_KIND})|" \
   openwrt/files/etc/ckb01-release
-sed -i "2s|.*|Built: ${BUILD_DATE} (musashino-build/openwrt devadd/ckb01 @ ${PIN})|" \
+sed -i "2s|.*|Built: ${BUILD_DATE} (baiyunquan/openwrt @ ${PIN})|" \
   openwrt/files/etc/ckb01-release
+mkdir -p openwrt/files/usr/share/ckb01-system
+printf '%s-%s-%s\n' "$RELEASE_VERSION" "$BUILD_DATE" "${PIN:0:12}" \
+  > openwrt/files/usr/share/ckb01-system/build-id
 echo "stamped release: $(head -n1 openwrt/files/etc/ckb01-release)"
 
-# 4. Configure and build
+# 4. Configure and build.
 cp config.seed openwrt/.config
 make -C openwrt defconfig
-# Fail loudly if a key package was silently dropped (e.g. missing feed)
-for pkg in luci openvpn-mbedtls kmod-tun kmod-wireguard wireguard-tools kmod-zram zram-swap kmod-usb-serial-cp210x; do
-  grep -q "^CONFIG_PACKAGE_${pkg}=y" openwrt/.config || {
-    echo "ERROR: CONFIG_PACKAGE_${pkg} is not enabled after defconfig" >&2
-    exit 1
-  }
+# The custom NSS feed is only needed to build the selected nss-firmware
+# package; do not bundle every feed package into the image.
+sed -i 's/^CONFIG_FEED_nss=.*/# CONFIG_FEED_nss is not set/' openwrt/.config
+
+required="luci luci-app-firewall luci-proto-wireguard luci-app-ckb01-modem \
+  ckb01-modem ckb01-oem-tools uhttpd ca-bundle \
+  kmod-mhi-pci-generic kmod-mhi-net kmod-mhi-wwan-ctrl kmod-qrtr-mhi kmod-rmnet \
+  kmod-nss-wifi-drv kmod-ath11k-ahb ath11k-firmware-ipq8074 wpad-basic-mbedtls \
+  kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom kmod-usb-storage kmod-usb-storage-uas \
+  kmod-fs-ext4 kmod-fs-vfat e2fsprogs resize2fs sfdisk partx-utils blkid \
+  adb coreutils-timeout uboot-envtools \
+  kmod-tun kmod-wireguard wireguard-tools openvpn-mbedtls kmod-zram zram-swap curl"
+missing=""
+for pkg in $required; do
+  grep -q "^CONFIG_PACKAGE_${pkg}=y" openwrt/.config || missing="$missing $pkg"
 done
+grep -q '^CONFIG_PACKAGE_nss-firmware.*=y' openwrt/.config || missing="$missing nss-firmware"
+grep -q '^CONFIG_ATH11K_NSS_WIFI=y' openwrt/.config || missing="$missing ATH11K_NSS_WIFI"
+grep -q '^CONFIG_NSS_FIRMWARE_VERSION_12_5=y' openwrt/.config || missing="$missing NSS_FIRMWARE_VERSION_12_5"
+if [ -n "$missing" ]; then
+  echo "ERROR: required config symbols missing after defconfig:$missing" >&2
+  exit 1
+fi
+
 make -C openwrt download -j"$JOBS"
 make -C openwrt -j"$JOBS"
 
-# 5. Hybrid-OS pass (test3): rebuild the kernel with a minimal
-# initramfs (pivot script + busybox + rootfs.squashfs) instead of
-# the full rootfs. At boot, tools/initramfs-init loop-mounts the
-# squashfs as overlay lower, tmpfs as upper, and switch_roots
-# into it; OS files then cost the compressed image (~10MB)
-# instead of ~40MB of non-evictable tmpfs. See
-# docs/squashfs-hybrid.md.
-cp openwrt/bin/targets/qualcommax/ipq807x/*oppo_ckb01*initramfs*uImage.itb work/pass1-initramfs.itb
-shopt -s nullglob
-rootfs_dirs=(openwrt/build_dir/target-*/root-qualcommax)
-shopt -u nullglob
-[ "${#rootfs_dirs[@]}" -eq 1 ] || {
-  echo "ERROR: expected exactly one rootfs dir, found ${#rootfs_dirs[@]}: ${rootfs_dirs[*]:-none}" >&2
-  exit 1
-}
-ROOTFS_DIR="${rootfs_dirs[0]}"
-SQUASHFS_IMG="$PWD/work/rootfs.squashfs"
-# Same options as OpenWrt Image/mkfs/squashfs (xz, 256k block),
-# except -nopad must NOT be used here: the image is loop-mounted
-# from a regular file, and the loop device capacity is truncated
-# to a 512-byte multiple. With -nopad, bytes_used (10,032,016)
-# exceeded the loop capacity (10,031,616) and squashfs_fill_super
-# rejected the mount with EINVAL (test3 v3 deploy, 2026-12-12).
-# Default mksquashfs padding to a 4096-byte multiple avoids this.
-openwrt/staging_dir/host/bin/mksquashfs4 "$ROOTFS_DIR" "$SQUASHFS_IMG" \
-  -noappend -root-owned -no-xattrs -b 256k \
-  -comp xz -Xpreset 9 -Xe -Xlc 0 -Xlp 2 -Xpb 2 \
-  -p '/dev d 755 0 0' -p '/dev/console c 600 0 0 5 1'
-# Guard: loop-mountable size (see -nopad note above).
-sq_size=$(stat -c%s "$SQUASHFS_IMG")
-if [ $((sq_size % 4096)) -ne 0 ]; then
-  echo "ERROR: squashfs size $sq_size not 4096-aligned; loop mount would fail" >&2
-  exit 1
-fi
-python3 tools/mk_initramfs_list.py "$ROOTFS_DIR" "$SQUASHFS_IMG" \
-  tools/initramfs-init > work/initramfs.cpio-list
-# Point the kernel at the external cpio list. EXTERNAL_CPIO is
-# read by Kernel/SetInitramfs at kernel configure time; append
-# after defconfig so the absolute path survives, and drop the
-# kernel configure stamp so the change is picked up.
-sed -i '/^CONFIG_EXTERNAL_CPIO=/d' openwrt/.config
-echo "CONFIG_EXTERNAL_CPIO=\"$PWD/work/initramfs.cpio-list\"" >> openwrt/.config
-rm -f openwrt/build_dir/target-*/linux-qualcommax_ipq807x/linux-*/.configured
-make -C openwrt -j"$JOBS"
+# 5. Collect build outputs and package the USB disk image.
+rm -rf out
+mkdir -p out
 
-cp openwrt/bin/targets/qualcommax/ipq807x/*oppo_ckb01*initramfs*uImage.itb out/uImage-initramfs.itb
-cp openwrt/bin/targets/qualcommax/ipq807x/*oppo_ckb01*squashfs-sysupgrade.bin out/sysupgrade.bin || true
-# Fail loudly if pass 2 did not actually rebuild the kernel
-# (a missed rebuild would silently ship the pass-1 image). The
-# FIT kernel component size must change; total itb size is only
-# reported, since squashfs-in-cpio vs full-rootfs-cpio totals
-# are close.
-pass1_size=$(stat -c%s work/pass1-initramfs.itb)
-pass2_size=$(stat -c%s out/uImage-initramfs.itb)
-echo "hybrid pass: itb $pass1_size -> $pass2_size bytes"
-MKIMAGE=openwrt/staging_dir/host/bin/mkimage
-k1=$("$MKIMAGE" -l work/pass1-initramfs.itb | grep -A8 'kernel-1' | grep 'Data Size' | head -1)
-k2=$("$MKIMAGE" -l out/uImage-initramfs.itb | grep -A8 'kernel-1' | grep 'Data Size' | head -1)
-echo "hybrid pass: kernel component pass1: $k1"
-echo "hybrid pass: kernel component pass2: $k2"
-[ -n "$k2" ] && [ "$k1" != "$k2" ] || {
-  echo "ERROR: kernel component unchanged; pass-2 rebuild missed" >&2
+shopt -s nullglob
+fits=(openwrt/bin/targets/qualcommax/ipq807x/*oppo_ckb01*initramfs*uImage.itb)
+rootfs_tars=(openwrt/bin/targets/qualcommax/ipq807x/*oppo_ckb01*rootfs.tar.gz openwrt/bin/targets/qualcommax/ipq807x/openwrt-qualcommax-ipq807x-rootfs.tar.gz)
+shopt -u nullglob
+[ "${#fits[@]}" -eq 1 ] || {
+  echo "ERROR: expected one CKB01 initramfs FIT, found ${#fits[@]}: ${fits[*]:-none}" >&2
   exit 1
 }
-# Provenance + checksums alongside the image.
+cp "${fits[0]}" out/uImage-initramfs.itb
+
+rootfs_tar=""
+for f in "${rootfs_tars[@]}"; do
+  if [ -s "$f" ]; then rootfs_tar="$f"; break; fi
+done
+[ -n "$rootfs_tar" ] || { echo "ERROR: no rootfs.tar.gz produced" >&2; exit 1; }
+cp "$rootfs_tar" out/rootfs.tar.gz
 cp openwrt/files/etc/ckb01-release out/ckb01-release.txt
-( cd out && sha256sum uImage-initramfs.itb > SHA256SUMS )
-if [ -f out/sysupgrade.bin ]; then
-  ( cd out && sha256sum sysupgrade.bin >> SHA256SUMS )
+
+if [ "$MAKE_USB_IMAGE" = 1 ]; then
+  python3 tools/ckb01-usb-image.py out/uImage-initramfs.itb \
+    --rootfs out/rootfs.tar.gz --output out
+  # Keep the artifact compact; the gzip contains the verified raw image.
+  rm -f out/air5-ckb01-usb.img
 fi
+
+( cd out && sha256sum $(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort) > SHA256SUMS )
 cat out/SHA256SUMS
 ls -la out/

@@ -1,0 +1,93 @@
+#!/bin/sh
+# CKB01 defaults: keep the two physical ports in the LAN bridge and add a
+# cellular netifd interface that ckb01-modem brings up after transport checks.
+. /lib/functions/system.sh
+
+[ "$(board_name)" = "oppo,ckb01" ] || exit 0
+
+valid_mac() {
+	printf '%s\n' "$1" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' || return 1
+	case "$1" in
+		00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|00:03:7f:ba:db:ad) return 1 ;;
+	esac
+	[ "$((0x${1%%:*} & 1))" -eq 0 ]
+}
+
+dt_mac() {
+	file="/sys/firmware/devicetree/base/soc@0/ppe@3a000000/ports/port@$1/local-mac-address"
+	[ -r "$file" ] || return 1
+	hexdump -v -e '6/1 "%02x:"' "$file" | sed 's/:$//'
+}
+
+mac=
+source=
+for port in 1 2; do
+	candidate=$(dt_mac "$port") || continue
+	if valid_mac "$candidate"; then
+		mac=$candidate
+		source=bootloader
+		break
+	fi
+done
+if [ -z "$mac" ]; then
+	art=$(find_mtd_chardev '0:ART')
+	[ -n "$art" ] || art=$(find_mtd_chardev ART)
+	if [ -n "$art" ] && [ -r "$art" ]; then
+		seed=$(sha256sum "$art" | awk '{print $1}')
+		source=ART-sha256
+	elif [ -s /sys/devices/soc0/serial_number ]; then
+		seed=$(sha256sum /sys/devices/soc0/serial_number | awk '{print $1}')
+		source=soc-serial-sha256
+	else
+		seed=$(hexdump -v -n 6 -e '6/1 "%02x"' /dev/urandom)
+		source=random-no-device-identity
+	fi
+	first=$(printf '%s' "$seed" | cut -c1-2)
+	mac=$(printf '%02x:%s' "$(( (0x$first & 254) | 2 ))" \
+		"$(printf '%s' "$seed" | cut -c3-12 | sed 's/../&:/g;s/:$//')")
+fi
+valid_mac "$mac" || exit 1
+
+uci -q batch <<'EOF'
+set network.cellular=interface
+set network.cellular.proto='ckb01_qmi'
+set network.cellular.apn='3gnet'
+set network.cellular.endpoint='4'
+set network.cellular.metric='10'
+set network.cellular.auto='0'
+set dhcp.cellular=dhcp
+set dhcp.cellular.interface='cellular'
+set dhcp.cellular.ignore='1'
+set dhcp.cellular.master='1'
+set dhcp.cellular.ndp='relay'
+set system.@system[0].hostname='ckb01'
+commit network
+commit dhcp
+EOF
+
+for dev in $(uci -q show network | sed -n 's/^network\.\([^=]*\)=device$/\1/p'); do
+	[ "$(uci -q get "network.$dev.name")" = br-lan ] || continue
+	uci set "network.$dev.macaddr=$mac"
+done
+uci commit network
+
+for zone in $(uci -q show firewall | sed -n 's/^firewall\.\([^=]*\)=zone$/\1/p'); do
+	[ "$(uci -q get "firewall.$zone.name")" = wan ] || continue
+	uci -q del_list "firewall.$zone.network=cellular"
+	uci add_list "firewall.$zone.network=cellular"
+	uci set "firewall.$zone.masq6=0"
+done
+# Fresh installs enable PPE/NSS flow offload; retain explicit choices.
+for option in flow_offloading flow_offloading_hw; do
+	if [ -z "$(uci -q get "firewall.@defaults[0].$option")" ]; then
+		uci set "firewall.@defaults[0].$option=1"
+	fi
+done
+uci commit firewall
+
+[ -n "$(uci -q get system.@system[0].zram_size_mb)" ] || uci set system.@system[0].zram_size_mb='128'
+[ -n "$(uci -q get system.@system[0].zram_comp_algo)" ] || uci set system.@system[0].zram_comp_algo='lzo'
+uci commit system
+printf 'source=%s\nlan=%s\n' "$source" "$mac" >/tmp/ckb01-mac-source
+logger -t ckb01 "LAN bridge MAC source: $source ($mac)"
+exit 0

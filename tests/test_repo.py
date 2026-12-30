@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Repository-level checks for the CKB01 USB feature set."""
+import hashlib
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def read(rel):
+    return (REPO / rel).read_text(encoding="utf-8")
+
+
+class TestBoardPatch(unittest.TestCase):
+    def setUp(self):
+        self.patch = read("patches/0001-qualcommax-add-oppo-ckb01.patch")
+
+    def test_soc_and_nss_dtsi_includes(self):
+        self.assertIn('#include "ipq8074-512m.dtsi"', self.patch)
+        self.assertIn('#include "ipq8074-nss.dtsi"', self.patch)
+        self.assertIn('#include "pmp8074.dtsi"', self.patch)
+
+    def test_art_and_calibration_variant(self):
+        self.assertIn('label = "0:ART"', self.patch)
+        self.assertIn('qcom,ath11k-calibration-variant = "OPPO-CKB01"', self.patch)
+        self.assertIn('qcom,board-id = <8 0>', self.patch)
+
+    def test_pcie_gicv2m_and_base_hardware(self):
+        self.assertIn('ckb01_msi: v2m@0', self.patch)
+        self.assertIn('msi-parent = <&ckb01_msi>', self.patch)
+        self.assertIn('perst-gpios = <&tlmm 58 GPIO_ACTIVE_LOW>', self.patch)
+        self.assertIn('pci17cb,0306', self.patch)
+
+    def test_memory_node(self):
+        self.assertIn('memory@40000000 {', self.patch)
+        self.assertIn('reg = <0 0x40000000 0 0x20000000>;', self.patch)
+
+    def test_profile_and_led_map(self):
+        self.assertIn('define Device/oppo_ckb01', self.patch)
+        self.assertIn('DEVICE_DTS_CONFIG := config@1', self.patch)
+        self.assertIn('DEVICE_DTS_DELIMITER := @', self.patch)
+        self.assertNotIn('config@hk09', self.patch)
+        self.assertIn('ckb01-modem ckb01-oem-tools luci-app-ckb01-modem', self.patch)
+        self.assertIn('label = "green:wlan"', self.patch)
+        self.assertIn('label = "red:mobile"', self.patch)
+
+
+class TestKernelAndNssPatches(unittest.TestCase):
+    def test_mhi_patch(self):
+        s = read("patches/950-ckb01-sdx55-mhi.patch")
+        self.assertIn("ckb01_sdx55_channels", s)
+        self.assertIn("no_auto_recovery", s)
+        self.assertIn("self_boot", s)
+        self.assertIn("MHI_CHANNEL_CONFIG_UL(46, \"IP_SW0\"", s)
+
+    def test_usb_root_pivot(self):
+        s = read("patches/0002-generic-initramfs-usb-root.patch")
+        self.assertIn("AIR5ROOT", s)
+        self.assertIn("switch_root", s)
+        self.assertIn("ckb01-system.conf", s)
+
+    def test_nss_rmnet_redir(self):
+        s = read("patches/0003-nss-wifi-drv-rmnet-redir.patch")
+        self.assertIn("nss_redir_is_rmnet", s)
+        self.assertIn('!strcmp(dev->rtnl_link_ops->kind, "rmnet")', s)
+        self.assertIn("disable", s.lower())
+
+
+class TestOverlay(unittest.TestCase):
+    def test_board_data(self):
+        data = (REPO / "files/lib/firmware/ath11k/IPQ8074/hw2.0/board-2.bin").read_bytes()
+        self.assertTrue(data.startswith(b"QCA-ATH11K-BOARD\0"))
+        self.assertEqual(
+            hashlib.sha256(data).hexdigest(),
+            "d53ce59c18ccc20b83f485aa7328ab1b07e837f724642da7a2bd31c574c8de16")
+
+    def test_nss_wifi_defaults(self):
+        s = read("files/etc/config/nss-wifi")
+        self.assertIn("offload '1'", s)
+        self.assertIn("firmware '12.5'", s)
+        self.assertIn("pool_size=10240", s)
+
+    def test_japan_wifi_and_background_radar(self):
+        s = read("files/lib/functions/ckb01-wifi.sh")
+        self.assertIn("set wireless.$radio.country='JP'", s)
+        self.assertIn("background_radar='1'", s)
+        self.assertIn("iw reg set JP", read("files/usr/sbin/ckb01-wifi-setup"))
+
+    def test_calibration_and_network_defaults(self):
+        s = read("files/lib/functions/ckb01-wifi.sh")
+        self.assertIn("ckb01_caldata_extract", s)
+        self.assertIn("0:ART", s)
+        n = read("files/etc/uci-defaults/99-ckb01-network")
+        self.assertIn("network.cellular.proto='ckb01_qmi'", n)
+        self.assertIn("flow_offloading_hw", n)
+
+    def test_single_oatp_runtime(self):
+        self.assertFalse((REPO / "files/usr/lib/oatp").exists())
+        self.assertFalse((REPO / "files/usr/sbin/oatprsync").exists())
+        self.assertIn("/usr/lib/ckb01-oem/runtime",
+                      read("package/ckb01-oem-tools/files/oatprsync"))
+
+    def test_legacy_lint_placeholders_stay_out_of_overlay(self):
+        s = read("build.sh")
+        for rel in (
+            "etc/preinit",
+            "lib/preinit/06_ckb01_hb",
+            "lib/preinit/82_config_generate",
+            "etc/init.d/ckb01-apps",
+            "etc/init.d/ckb01-autosave",
+            "etc/init.d/ckb01-settings",
+            "usr/sbin/ckb01-save",
+            "usr/sbin/ckb01-autosaved",
+            "usr/sbin/ckb01-hb-start",
+        ):
+            self.assertTrue((REPO / "files" / rel).is_file(), rel)
+            self.assertIn(rel, s)
+        self.assertTrue((REPO / "tools/initramfs-init").is_file())
+        self.assertTrue(
+            (REPO / "package/ckb01-heartbeat/src/ckb01-hb.c").is_file())
+
+
+class TestBuildConfiguration(unittest.TestCase):
+    def test_build_pins_nss_and_tree(self):
+        s = read("build.sh")
+        self.assertIn("980082901e8f52c097d6a5c37e755010f2e46a4e", s)
+        self.assertIn("1f60d7e9409930bbd298eae1831c5b76d21eb1d2", s)
+        self.assertIn("0001-qualcommax-add-oppo-ckb01.patch", s)
+        self.assertIn("0002-generic-initramfs-usb-root.patch", s)
+        self.assertIn("0003-nss-wifi-drv-rmnet-redir.patch", s)
+        self.assertIn("950-ckb01-sdx55-mhi.patch", s)
+        self.assertIn("ckb01-usb-image.py", s)
+
+    def test_config_seed_required_features(self):
+        s = read("config.seed")
+        for symbol in (
+            "CONFIG_TARGET_qualcommax_ipq807x_DEVICE_oppo_ckb01=y",
+            "CONFIG_TARGET_ROOTFS_INITRAMFS=y",
+            "CONFIG_TARGET_ROOTFS_SQUASHFS=n",
+            "CONFIG_TARGET_ROOTFS_EXT4FS=n",
+            "CONFIG_TARGET_ROOTFS_TARGZ=y",
+            "CONFIG_PACKAGE_ckb01-modem=y",
+            "CONFIG_PACKAGE_ckb01-oem-tools=y",
+            "CONFIG_PACKAGE_luci-app-ckb01-modem=y",
+            "CONFIG_PACKAGE_kmod-nss-wifi-drv=y",
+            "CONFIG_ATH11K_NSS_WIFI=y",
+            "CONFIG_NSS_FIRMWARE_VERSION_12_5=y",
+            "CONFIG_PACKAGE_kmod-mhi-pci-generic=y",
+            "CONFIG_PACKAGE_kmod-rmnet=y",
+            "CONFIG_PACKAGE_wpad-basic-mbedtls=y",
+        ):
+            self.assertIn(symbol, s)
+
+
+if __name__ == "__main__":
+    unittest.main()

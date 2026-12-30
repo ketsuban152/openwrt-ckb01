@@ -1,0 +1,134 @@
+--- a/target/linux/generic/other-files/init
++++ b/target/linux/generic/other-files/init
+@@ -1,14 +1,123 @@
+ #!/bin/sh
+ # Copyright (C) 2006 OpenWrt.org
+-export INITRAMFS=1
+-
+-# switch to tmpfs to allow run daemons in jail on initramfs boot
+-DIRS=$(echo *)
++export PATH=/usr/sbin:/usr/bin:/sbin:/bin
++cd /
++. /lib/functions/ckb01-block.sh
++. /lib/functions/ckb01-system.sh
+ NEW_ROOT=/new_root
+ 
+-mkdir -p $NEW_ROOT
+-mount -t tmpfs tmpfs $NEW_ROOT
++boot_log() {
++	echo "ckb01-init: $*"
++}
+ 
+-cp -pr $DIRS $NEW_ROOT
++# No procd/hotplug exists yet. Use static device nodes in the initramfs.
++make_block_node() {
++	local name="$1" numbers
++	[ -b "/dev/$name" ] && return 0
++	numbers=$(cat "/sys/class/block/$name/dev" 2>/dev/null) || return 1
++	mknod "/dev/$name" b "${numbers%:*}" "${numbers#*:}"
++}
+ 
+-exec switch_root $NEW_ROOT /sbin/init
++find_usb_root() {
++	local partition name label
++	ROOT_DEV=""
++	for partition in /sys/class/block/sd*; do
++		[ -r "$partition/partition" ] || continue
++		[ "$(cat "$partition/partition")" = 2 ] || continue
++		name=${partition##*/}
++		make_block_node "$name" || continue
++		label=$(ckb01_block_label "/dev/$name")
++		[ "$label" = AIR5ROOT ] || continue
++		if [ -n "$ROOT_DEV" ]; then
++			boot_log "multiple AIR5ROOT partitions; using RAM recovery"
++			ROOT_DEV=""
++			return 2
++		fi
++		ROOT_DEV="/dev/$name"
++	done
++	[ -n "$ROOT_DEV" ]
++}
++
++unmount_early_fs() {
++	# MUST happen before copying the RAM root: never traverse proc/sysfs.
++	umount /sys 2>/dev/null || umount -l /sys 2>/dev/null
++	umount /proc 2>/dev/null || umount -l /proc 2>/dev/null
++}
++
++mkdir -p /proc /sys /dev /tmp "$NEW_ROOT"
++mount -t proc proc /proc
++mount -t sysfs sysfs /sys
++
++if tr '\000' '\n' </sys/firmware/devicetree/base/compatible | grep -qx 'oppo,ckb01'; then
++	boot_log "loading early USB/storage modules"
++	# Same boot-module entry point as procd init; do not load modules.d here
++	# (ath11k calibration hotplug must run in the final root).
++	if ! /bin/busybox timeout 20 /sbin/kmodloader /etc/modules-boot.d/; then
++		boot_log "early module load reported an error/timeout; continuing discovery"
++	fi
++	if command -v blkid >/dev/null 2>&1 || [ -x /sbin/block ]; then
++		boot_log "waiting up to 30 seconds for ext4 AIR5ROOT (partition 2)"
++		elapsed=0
++		while :; do
++			find_usb_root
++			found=$?
++			[ "$found" = 0 ] && break
++			[ "$found" = 2 ] && break
++			[ "$elapsed" -ge 30 ] && break
++			sleep 1
++			elapsed=$((elapsed + 1))
++		done
++		if [ -n "$ROOT_DEV" ]; then
++			boot_log "mounting $ROOT_DEV on $NEW_ROOT"
++			if mount -t ext4 -o rw,noatime "$ROOT_DEV" "$NEW_ROOT"; then
++				if [ -f "$NEW_ROOT/ckb01-system.conf" ]; then
++					if ckb01_system_mount "$NEW_ROOT"; then
++						boot_log "compressed persistent root ready: $ROOT_DEV"
++						unset INITRAMFS
++						unmount_early_fs
++						exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init
++					fi
++					boot_log "compressed root failed validation/mount; using RAM recovery"
++					ckb01_system_cleanup "$NEW_ROOT"
++				elif [ -f "$NEW_ROOT/etc/openwrt_release" ] &&
++				   [ -x "$NEW_ROOT/sbin/init" ] &&
++				   [ -d "$NEW_ROOT/lib/modules/$(uname -r)" ] &&
++				   [ "$(cat "$NEW_ROOT/usr/share/ckb01-system/build-id" 2>/dev/null)" = "$(cat /usr/share/ckb01-system/build-id 2>/dev/null)" ]; then
++					boot_log "persistent root ready: $ROOT_DEV; starting OpenWrt"
++					unset INITRAMFS
++					unmount_early_fs
++					exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init
++				fi
++				boot_log "AIR5ROOT lacks OpenWrt init or matching kernel modules"
++				umount "$NEW_ROOT" || umount -l "$NEW_ROOT"
++			else
++				boot_log "cannot mount AIR5ROOT; using RAM recovery"
++			fi
++		else
++			boot_log "no unique AIR5ROOT found"
++		fi
++	else
++		boot_log "neither blkid nor block is available in initramfs"
++	fi
++fi
++
++# Normal initramfs recovery, with all early virtual mounts detached first.
++unmount_early_fs
++export INITRAMFS=1
++boot_log "starting RAM recovery; changes will not persist"
++mount -t tmpfs tmpfs "$NEW_ROOT" || {
++	boot_log "cannot allocate RAM root; opening emergency console"
++	exec /bin/sh </dev/console >/dev/console 2>&1
++}
++mkdir -p "$NEW_ROOT/proc" "$NEW_ROOT/sys"
++# Explicit exclusions also prevent copying /new_root into itself. Even a
++# failed unmount cannot make this loop descend into proc or sysfs.
++for entry in /* /.[!.]* /..?*; do
++	[ -e "$entry" ] || [ -L "$entry" ] || continue
++	case "$entry" in /proc|/sys|/ckb01-storage|/ckb01-rom|"$NEW_ROOT") continue;; esac
++	cp -pr "$entry" "$NEW_ROOT/" || {
++		boot_log "RAM copy failed at $entry; opening emergency console"
++		exec /bin/sh </dev/console >/dev/console 2>&1
++	}
++done
++exec /bin/busybox switch_root "$NEW_ROOT" /sbin/init

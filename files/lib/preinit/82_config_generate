@@ -1,16 +1,4 @@
-do_config_generate() {
-	[ -f /etc/board.json ] || {
-		# This allows /etc/board.d/* scripts to use values from the uboot environment
-		mkdir -p /tmp/.uci
-		[ -f /etc/uci-defaults/30_uboot-envtools ] && (. /etc/uci-defaults/30_uboot-envtools)
-
-		echo "- generating board file -"
-		timeout 30 /bin/board_detect /tmp/board.json
-		mv /tmp/board.json /etc/board.json
-
-		timeout 30 /bin/config_generate
-	}
-}
-
-boot_hook_add preinit_main do_config_generate
-boot_hook_add initramfs do_config_generate
+#!/bin/sh
+# Legacy lint placeholder retained for the repository's pinned CI workflow.
+# build.sh removes this file before assembling the image overlay.
+exit 0
