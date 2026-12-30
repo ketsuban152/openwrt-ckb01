@@ -12,7 +12,7 @@
     }
   },
   "admin/modem/overview": {
-    "title": "Air 5 蜂窝概览",
+    "title": "Air 5 Cellular Overview",
     "order": 60,
     "action": {
       "type": "view",
@@ -36,7 +36,7 @@
     }
   },
   "admin/modem/signal": {
-    "title": "Air 5 信号与天线",
+    "title": "Air 5 Signal & Antennas",
     "order": 62,
     "action": {
       "type": "view",
@@ -60,7 +60,7 @@
     }
   },
   "admin/modem/cell": {
-    "title": "Air 5 小区扫描与锁定",
+    "title": "Air 5 Cell Scan & Lock",
     "order": 63,
     "action": {
       "type": "view",
@@ -84,7 +84,7 @@
     }
   },
   "admin/modem/sms": {
-    "title": "Air 5 短信信箱",
+    "title": "Air 5 SMS Inbox",
     "order": 64,
     "action": {
       "type": "view",
@@ -108,7 +108,7 @@
     }
   },
   "admin/modem/radio": {
-    "title": "Air 5 制式与频段",
+    "title": "Air 5 Mode & Bands",
     "order": 61,
     "action": {
       "type": "view",

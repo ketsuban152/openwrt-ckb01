@@ -173,11 +173,11 @@ LuciTable.prototype = {
 	}
 };
 
-function value(v,unit){return v==null||v===''||typeof v==='number'&&!Number.isFinite(v)?'未报告':(typeof v==='number'?String(Math.round(v*10)/10):String(v))+(unit?' '+unit:'');}
+function value(v,unit){return v==null||v===''||typeof v==='number'&&!Number.isFinite(v)?'Not reported':(typeof v==='number'?String(Math.round(v*10)/10):String(v))+(unit?' '+unit:'');}
 function rows(pairs){return pairs.map(function(p){return {type:'plain_text',key:p[0],value:value(p[1],p[2])};});}
 function styles(){if(!document.getElementById('air5-css'))document.head.appendChild(E('link',{id:'air5-css',rel:'stylesheet',href:L.resource('ckb01/console.css')}));}
 return baseclass.extend({Table:LuciTable,value:value,rows:rows,styles:styles,
- time:function(t){return t?new Date(t*1000).toLocaleString():'未报告';},
- age:function(s,t){return t==null?'未取得样本':Math.max(0,(s.server_time||t)-t)+' 秒前';},
+ time:function(t){return t?new Date(t*1000).toLocaleString():'Not reported';},
+ age:function(s,t){return t==null?'No sample yet':Math.max(0,(s.server_time||t)-t)+'s ago';},
  notice:function(e){return E('div',{'class':'alert-message warning',role:'status'},e.message||String(e));}
 });

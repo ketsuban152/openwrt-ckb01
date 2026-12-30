@@ -90,8 +90,8 @@ json_object *air_store_ingest(AirStore *s, const char *iccid,
   g_byte_array_unref(bytes);
   json_object *m = air_sms_decode(pdu);
   gboolean decoded = air_int(m, "ok") != 0;
-  const char *sender = decoded ? air_str(m, "sender") : "未知来源";
-  const char *text = decoded ? air_str(m, "text") : "[原始短信未解码]";
+  const char *sender = decoded ? air_str(m, "sender") : "Unknown sender";
+  const char *text = decoded ? air_str(m, "text") : "[Raw SMS not decoded]";
   int64_t ts = decoded ? air_int(m, "timestamp") : time(NULL), id = 0;
   unsigned total = decoded ? air_int(m, "parts") : 1,
            part = decoded ? air_int(m, "part") : 1;
@@ -162,7 +162,7 @@ json_object *air_store_ingest(AirStore *s, const char *iccid,
     while (sqlite3_step(p) == SQLITE_ROW) {
       unsigned n = sqlite3_column_int(p, 0);
       while (next < n) {
-        g_string_append_printf(joined, "[缺少分片 %u]", next);
+        g_string_append_printf(joined, "[Missing part %u]", next);
         next++;
       }
       g_string_append(joined, col(p, 1));
@@ -171,7 +171,7 @@ json_object *air_store_ingest(AirStore *s, const char *iccid,
     }
     sqlite3_finalize(p);
     while (next <= total) {
-      g_string_append_printf(joined, "[缺少分片 %u]", next);
+      g_string_append_printf(joined, "[Missing part %u]", next);
       next++;
     }
     p = prep(s, "UPDATE messages SET text=?,complete=? WHERE id=?");
