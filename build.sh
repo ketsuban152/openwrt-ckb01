@@ -124,6 +124,21 @@ patch -p1 -d openwrt --batch --forward < "$PWD/patches/0003-nss-wifi-drv-rmnet-r
 cp patches/950-ckb01-sdx55-mhi.patch \
   openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch
 
+# Background CAC/radar detection for the offloaded NSS Wi-Fi stack.
+# The cfg80211/mac80211 update must precede the nss-wifi series, while the
+# ath11k change is applied after it so its vdev/channel paths match the
+# offload hooks. hostapd keeps background radar for widths up to 80 MHz.
+rm -f \
+  openwrt/package/kernel/mac80211/patches/subsys/611-ckb01-cfg80211-mac80211-background-cac.patch \
+  openwrt/package/kernel/mac80211/patches/nss-wifi/919-ckb01-ath11k-background-radar.patch \
+  openwrt/package/network/services/hostapd/patches/964-AP-use-background-radar-only-up-to-80-MHz.patch
+cp patches/611-ckb01-cfg80211-mac80211-background-cac.patch \
+  openwrt/package/kernel/mac80211/patches/subsys/611-ckb01-cfg80211-mac80211-background-cac.patch
+cp patches/919-ckb01-ath11k-background-radar.patch \
+  openwrt/package/kernel/mac80211/patches/nss-wifi/919-ckb01-ath11k-background-radar.patch
+cp patches/964-AP-use-background-radar-only-up-to-80-MHz.patch \
+  openwrt/package/network/services/hostapd/patches/964-AP-use-background-radar-only-up-to-80-MHz.patch
+
 # 3. Local packages and overlay.
 for pkg in ckb01-modem ckb01-oem-tools luci-app-ckb01-modem; do
   rm -rf "openwrt/package/$pkg"

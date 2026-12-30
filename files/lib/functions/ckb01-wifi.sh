@@ -148,6 +148,26 @@ ckb01_wifi_channel() (
 	return 1
 )
 
+ckb01_wifi_5g_160() (
+	info=$1
+	awk '
+	/HE Iftypes: AP/ { ap = 1; next }
+	/HE Iftypes:/ { ap = 0 }
+	ap && /HE160\/5GHz/ { found = 1 }
+	END { exit !found }' "$info" || return 1
+	# Japan allows 160 MHz on the DFS block 100-128 (center 114).
+	iw reg get 2>/dev/null | awk '
+	/\(5490 - 5730 @ 160\)/ && /DFS/ { found = 1 }
+	END { exit !found }' || return 1
+	for part in 100 104 108 112 116 120 124 128; do
+		awk -v chan="[$part]" -v freq="$((5000 + part * 5))" '
+		$1 == "*" && $2 == freq && $3 == "MHz" && $4 == chan &&
+		$0 !~ /disabled|no 80MHz|no 160MHz/ { found = 1 }
+		END { exit !found }' "$info" || return 1
+	done
+	return 0
+)
+
 ckb01_wifi_wait() {
 	local ckb01_attempts=$1
 	local ckb01_attempt=0
@@ -170,22 +190,31 @@ ckb01_wifi_configure_radio() (
 	# Mark the device, rather than the SSID, so LuCI edits survive later retries.
 	[ "$(uci -q get "wireless.$radio.ckb01_initialized")" != 1 ] || return 0
 	grep -q 'HE Iftypes:.*AP' "$info" || { echo "$band: no HE AP capability on $phy" >&2; return 1; }
-	channel=$(ckb01_wifi_channel "$band" "$info") || {
-		echo "$band: no usable non-DFS channel/block" >&2; return 1;
-	}
 	mac=$(ckb01_wifi_mac "$candidate" "$seed" "$band" "$used") || return 1
+	local channel htmode radar ssid
 	case "$band" in
-		2g) ssid=Air5-2G; htmode=HE20 ;;
-		5g) ssid=Air5-5G; htmode=HE80 ;;
+		2g)
+			channel=$(ckb01_wifi_channel "$band" "$info") || {
+				echo "$band: no usable non-DFS channel/block" >&2; return 1;
+			}
+			ssid=Air5-2G; htmode=HE20; radar=0 ;;
+		5g)
+			if ckb01_wifi_5g_160 "$info"; then
+				# The offchannel radar chain checks at most 80 MHz.
+				# 160 MHz therefore uses normal DFS CAC on channel 100.
+				channel=100; htmode=HE160; radar=0
+			else
+				channel=$(ckb01_wifi_channel "$band" "$info") || {
+					echo "$band: no usable non-DFS channel/block" >&2; return 1;
+				}
+				htmode=HE80; radar=1
+			fi
+			ssid=Air5-5G ;;
 		*) return 1 ;;
 	esac
-	local radar=
-	if [ "$band" = 5g ]; then
-		radar="set wireless.$radio.background_radar='1'"
-	fi
 	uci -q batch <<EOF
 set wireless.$radio.country='JP'
-$radar
+set wireless.$radio.background_radar='$radar'
 set wireless.$radio.channel='$channel'
 set wireless.$radio.htmode='$htmode'
 set wireless.$radio.disabled='0'

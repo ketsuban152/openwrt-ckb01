@@ -83,8 +83,30 @@ class TestOverlay(unittest.TestCase):
     def test_japan_wifi_and_background_radar(self):
         s = read("files/lib/functions/ckb01-wifi.sh")
         self.assertIn("set wireless.$radio.country='JP'", s)
-        self.assertIn("background_radar='1'", s)
+        self.assertIn("set wireless.$radio.background_radar='$radar'", s)
+        self.assertIn("ckb01_wifi_5g_160", s)
+        self.assertIn(r"\(5490 - 5730 @ 160\)", s)
+        self.assertIn("channel=100; htmode=HE160; radar=0", s)
+        self.assertIn("htmode=HE80; radar=1", s)
         self.assertIn("iw reg set JP", read("files/usr/sbin/ckb01-wifi-setup"))
+
+    def test_background_cac_kernel_patches(self):
+        cfg = read("patches/611-ckb01-cfg80211-mac80211-background-cac.patch")
+        self.assertIn("cfg80211_background_cac_done", cfg)
+        self.assertIn("background_radar_hit", cfg)
+        self.assertIn("EXPORT_SYMBOL(cfg80211_background_cac_done)", cfg)
+        ath = read("patches/919-ckb01-ath11k-background-radar.patch")
+        self.assertIn("ath11k_mac_op_set_radar_background", ath)
+        self.assertIn("NL80211_EXT_FEATURE_RADAR_BACKGROUND", ath)
+        self.assertIn("ATH11K_DFS_REG_MKK", ath)
+        self.assertIn("cfg80211_chandef_get_width(chandef) > 80", ath)
+        self.assertNotIn("green_ap", ath)
+
+    def test_hostapd_background_radar_width_guard(self):
+        s = read("patches/964-AP-use-background-radar-only-up-to-80-MHz.patch")
+        self.assertIn("hostapd_get_oper_chwidth(iface->conf) > CONF_OPER_CHWIDTH_80MHZ",
+                      s)
+        self.assertIn("return false;", s)
 
     def test_calibration_and_network_defaults(self):
         s = read("files/lib/functions/ckb01-wifi.sh")
@@ -129,6 +151,11 @@ class TestBuildConfiguration(unittest.TestCase):
         self.assertIn("0002-generic-initramfs-usb-root.patch", s)
         self.assertIn("0003-nss-wifi-drv-rmnet-redir.patch", s)
         self.assertIn("950-ckb01-sdx55-mhi.patch", s)
+        self.assertIn("611-ckb01-cfg80211-mac80211-background-cac.patch", s)
+        self.assertIn("919-ckb01-ath11k-background-radar.patch", s)
+        self.assertIn("964-AP-use-background-radar-only-up-to-80-MHz.patch", s)
+        self.assertIn("mac80211/patches/nss-wifi/919-", s)
+        self.assertIn("hostapd/patches/964-", s)
         self.assertIn("ckb01-usb-image.py", s)
 
     def test_config_seed_required_features(self):
