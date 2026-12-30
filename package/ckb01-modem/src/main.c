@@ -11,7 +11,8 @@ static void usage(void) {
           "ckb01-modem [--device /dev/wwan...qmi0|qrtr] "
           "status|probe [--transport-only]|discover|radio n78|radio auto|profile cu|profile "
           "restore|connect APN NETIF "
-          "ENDPOINT\nckb01-modem decode SERVICE BODY_HEX"
+          "ENDPOINT [AUTH USERNAME PASSWORD]\n"
+          "ckb01-modem decode SERVICE BODY_HEX"
           "\nckb01-modem [--device qrtr] cell status|scan|clear|lock PCI ARFCN SCS_KHZ BAND\n"
           "ckb01-modem radio-policy status|apply FILE|restore FILE|defaults FILE|boot|recover\n"
           "CKB01_BACKUP_DIR must refer to a USB directory for profile operations.\n");
@@ -54,7 +55,7 @@ int main(int argc, char **argv) {
        (i >= argc || (strcmp(argv[i], "n78") && strcmp(argv[i], "auto")))) ||
       (!prof && !conn && !rf && !cell && !policy && strcmp(cmd, "probe") && strcmp(cmd, "status") &&
        strcmp(cmd, "discover")) ||
-      (conn && argc - i != 3) ||
+      (conn && argc - i != 3 && argc - i != 6) ||
       ((!strcmp(cmd, "probe") || !strcmp(cmd, "status") ||
         !strcmp(cmd, "discover")) && argc - i != (transport_only ? 1 : 0))) {
     usage();
@@ -138,7 +139,10 @@ int main(int argc, char **argv) {
     if (!end || *end || ep > 0xffffffffUL)
       rc = 2;
     else
-      rc = session(&m, argv[i], argv[i + 1], device, ep);
+      rc = session(&m, argv[i], argv[i + 1], device, ep,
+                   argc - i == 6 ? argv[i + 3] : NULL,
+                   argc - i == 6 ? argv[i + 4] : NULL,
+                   argc - i == 6 ? argv[i + 5] : NULL);
   } else {
     json_object *o = transport_only ? probe_transport(&m) : probe(&m);
     if (transport_only && !good(o))

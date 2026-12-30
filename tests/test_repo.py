@@ -126,6 +126,54 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("network.cellular.proto='ckb01_qmi'", n)
         self.assertIn("flow_offloading_hw", n)
 
+    def test_cellular_apn_authentication(self):
+        proto = read("package/ckb01-modem/files/ckb01_qmi.sh")
+        for option in ("auth", "username", "password"):
+            self.assertIn(f" proto_config_add_string {option}", proto)
+        self.assertIn(
+            '/usr/sbin/ckb01-session "$interface" "$apn" "$endpoint" '
+            '"$auth" "$username" "$password"', proto)
+        self.assertIn(
+            '[ "$apn" = plus.4g ] && [ -z "$auth" ] && '
+            '[ -z "$username" ] && [ -z "$password" ]', proto)
+        self.assertIn("auth=chap; username=plus; password=4g", proto)
+        session = read("package/ckb01-modem/files/ckb01-session")
+        self.assertIn(
+            'ckb01-modem connect "$apn" "$interface" "$endpoint" '
+            '"$auth" "$username" "$password"', session)
+        src = read("package/ckb01-modem/src/session.c")
+        self.assertIn("auth_code(auth)", src)
+        self.assertIn("qmi_message_add_raw_tlv(q, 0x17", src)
+        self.assertIn("qmi_message_add_raw_tlv(q, 0x18", src)
+        ui = read(
+            "package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+            "protocol/ckb01_qmi.js")
+        self.assertIn("form.ListValue, 'auth'", ui)
+        self.assertIn("form.Value, 'username'", ui)
+        self.assertIn("form.Value, 'password'", ui)
+        self.assertIn("o.password = true;", ui)
+        defaults = read("files/etc/uci-defaults/99-ckb01-network")
+        self.assertIn("set network.cellular.apn='plus.4g'", defaults)
+        self.assertIn("set network.cellular.auth='chap'", defaults)
+        self.assertIn("set network.cellular.username='plus'", defaults)
+        self.assertIn("set network.cellular.password='4g'", defaults)
+
+    def test_fresh_radio_default_uses_all_supported_bands(self):
+        src = read("package/ckb01-modem/src/radio_policy.c")
+        self.assertIn("static bool fresh_default(Modem *m)", src)
+        self.assertIn('text(def, "mode", "auto");', src)
+        self.assertIn('text(def, "nr_mode", "sa");', src)
+        self.assertIn('text(def, "lte_bands", "all");', src)
+        self.assertIn('text(def, "nr_sa_bands", "all");', src)
+        self.assertIn('text(def, "nr_nsa_bands", "all");', src)
+        self.assertIn('json_tokener_parse("[\\"nr\\",\\"lte\\"]")', src)
+        self.assertIn("static bool legacy_default(json_object *saved)", src)
+        self.assertIn("static const int lte[] = {1, 41, 42}, sa[] = {77};",
+                      src)
+        self.assertIn("if (nas && !legacy_default(saved))", src)
+        self.assertIn("result = fresh_default(m);", src)
+        self.assertNotIn('add16(q, 0x11, 0x50);', src)
+
     def test_single_oatp_runtime(self):
         self.assertFalse((REPO / "files/usr/lib/oatp").exists())
         self.assertFalse((REPO / "files/usr/sbin/oatprsync").exists())

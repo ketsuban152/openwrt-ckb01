@@ -528,9 +528,13 @@ static bool owner_alive(json_object *j) {
   g_free(s);
   return match;
 }
+static bool record_version(json_object *o) {
+  int64_t v = jint(o, "version");
+  return v == 1 || v == 2;
+}
 static json_object *record(json_object *nas, json_object *cap) {
   json_object *r = ok();
-  num(r, "version", 1);
+  num(r, "version", 2);
   json_object_object_add(r, "nas", copy(nas));
   json_object_object_add(r, "config", radio_policy_decode(nas, cap));
   return r;
@@ -587,13 +591,77 @@ static bool wait_network(Modem *m, json_object *target, bool want_data,
   }
   return false;
 }
+static bool numbers_are(json_object *a, const int *values, size_t count) {
+  if (!json_object_is_type(a, json_type_array) ||
+      json_object_array_length(a) != count)
+    return false;
+  for (size_t i = 0; i < count; i++)
+    if (json_object_get_int(json_object_array_get_idx(a, i)) != values[i])
+      return false;
+  return true;
+}
+static bool legacy_default(json_object *saved) {
+  static const int lte[] = {1, 41, 42}, sa[] = {77};
+  json_object *c = at(saved, "config"), *order = at(c, "order");
+  if (jint(saved, "version") != 1 || !good(c) ||
+      strcmp(jstr(c, "mode"), "lte") || strcmp(jstr(c, "nr_mode"), "sa") ||
+      !numbers_are(at(c, "lte_bands"), lte, 3) ||
+      !numbers_are(at(c, "nr_sa_bands"), sa, 1) ||
+      !numbers_are(at(c, "nr_nsa_bands"), NULL, 0) ||
+      !json_object_is_type(order, json_type_array) ||
+      json_object_array_length(order) != 2)
+    return false;
+  return !strcmp(json_object_get_string(json_object_array_get_idx(order, 0)),
+                 "lte") &&
+         !strcmp(json_object_get_string(json_object_array_get_idx(order, 1)),
+                 "nr");
+}
+static bool fresh_default(Modem *m) {
+  json_object *ssp = get(m, 3, 0x34), *cap = get(m, 2, 0x45);
+  json_object *def = radio_policy_decode(ssp, cap), *valid = NULL,
+              *target = NULL, *back = NULL;
+  bool ok = false;
+  if (!good(def)) {
+    json_object_put(def);
+    json_object_put(ssp);
+    json_object_put(cap);
+    return false;
+  }
+  text(def, "mode", "auto");
+  text(def, "nr_mode", "sa");
+  text(def, "lte_bands", "all");
+  text(def, "nr_sa_bands", "all");
+  text(def, "nr_nsa_bands", "all");
+  json_object_object_add(def, "order",
+                         json_tokener_parse("[\"nr\",\"lte\"]"));
+  valid = radio_policy_validate(def, cap);
+  json_object_put(def);
+  if (!good(valid))
+    goto done;
+  target = target_nas(ssp, valid);
+  if (!write_nas(m, target, &back))
+    goto done;
+  json_object *rec = record(back, cap);
+  ok = good(at(rec, "config")) && save("radio.json", rec);
+  json_object_put(rec);
+done:
+  if (back)
+    json_object_put(back);
+  if (target)
+    json_object_put(target);
+  if (valid)
+    json_object_put(valid);
+  json_object_put(ssp);
+  json_object_put(cap);
+  return ok;
+}
 /* Called with radio.lock held, at startup and by the WDS owner on every
  * connect. */
 bool radio_policy_boot(Modem *m) {
   json_object *j = load("radio-transaction.json"), *saved = load("radio.json"),
               *nas = at(saved, "nas");
   bool result = true;
-  if (saved && (jint(saved, "version") != 1 || !good(nas))) {
+  if (saved && (!record_version(saved) || !good(nas))) {
     if (j)
       json_object_put(j);
     json_object_put(saved);
@@ -626,19 +694,10 @@ bool radio_policy_boot(Modem *m) {
       return result;
     }
   }
-  if (nas)
+  if (nas && !legacy_default(saved))
     result = write_nas(m, nas, NULL);
-  else {
-    QmiMessage *q = request(m, 3, 0x33, NULL);
-    if (q) {
-      add16(q, 0x11, 0x50);
-      addhex(q, 0x16, "0000000000");
-      add8(q, 0x17, 0);
-    }
-    json_object *r = call(m, q);
-    result = good(r);
-    json_object_put(r);
-  }
+  else
+    result = fresh_default(m);
   if (j)
     json_object_put(j);
   if (saved)
@@ -758,7 +817,7 @@ json_object *radio_policy_control(Modem *m, int argc, char **argv) {
   current = load("radio.json");
   if (restore) {
     candidate = load("radio-previous.json");
-    if (!candidate || jint(candidate, "version") != 1 ||
+    if (!candidate || !record_version(candidate) ||
         !good(at(candidate, "nas"))) {
       o = error("NO_PREVIOUS", "No previous radio configuration");
       goto done;

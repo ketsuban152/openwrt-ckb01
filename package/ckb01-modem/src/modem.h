@@ -54,7 +54,8 @@ json_object *radio_policy_decode(json_object *,json_object *);
 json_object *radio_policy_validate(json_object *,json_object *);
 bool restore_nas(Modem *, json_object *);
 int profile(Modem *, const char *, const char *);
-int session(Modem *, const char *, const char *, const char *, guint32);
+int session(Modem *, const char *, const char *, const char *, guint32,
+            const char *, const char *, const char *);
 bool confirm_data_format(Modem *, guint32);
 bool bind_wds(Modem *, guint32, unsigned);
 bool cell_identity(guint8[74], unsigned, unsigned, unsigned, unsigned);

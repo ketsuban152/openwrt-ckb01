@@ -198,12 +198,34 @@ bool bind_wds(Modem *m, guint32 ep, unsigned family) {
   json_object_put(r);
   return ok;
 }
-static json_object *start(Modem *m, const char *apn, unsigned family) {
+static guint8 auth_code(const char *auth) {
+  if (!auth || !*auth || !g_ascii_strcasecmp(auth, "none") ||
+      !g_ascii_strcasecmp(auth, "0"))
+    return 0;
+  if (!g_ascii_strcasecmp(auth, "pap") || !g_ascii_strcasecmp(auth, "1"))
+    return 1;
+  if (!g_ascii_strcasecmp(auth, "chap") || !g_ascii_strcasecmp(auth, "2"))
+    return 2;
+  if (!g_ascii_strcasecmp(auth, "both") ||
+      !g_ascii_strcasecmp(auth, "paporchap") ||
+      !g_ascii_strcasecmp(auth, "3"))
+    return 3;
+  return 2;
+}
+static json_object *start(Modem *m, const char *apn, unsigned family,
+                          const char *auth, const char *username,
+                          const char *password) {
   QmiMessage *q = request(m, 1, 0x20, NULL);
   if (!q)
     return failure("WDS unavailable");
   qmi_message_add_raw_tlv(q, 0x14, (const guint8 *)apn, strlen(apn), NULL);
-  add8(q, 0x16, 0);
+  add8(q, 0x16, auth_code(auth));
+  if (username && *username)
+    qmi_message_add_raw_tlv(q, 0x17, (const guint8 *)username,
+                            strlen(username), NULL);
+  if (password && *password)
+    qmi_message_add_raw_tlv(q, 0x18, (const guint8 *)password,
+                            strlen(password), NULL);
   add8(q, 0x19, family);
   return run(m, q);
 }
@@ -280,7 +302,8 @@ bool confirm_data_format(Modem *m, guint32 ep) {
   return ok;
 }
 int session(Modem *m, const char *apn, const char *iface, const char *device,
-            guint32 ep) {
+            guint32 ep, const char *auth, const char *username,
+            const char *password) {
   json_object *d = discover();
   char *data = g_strdup(jstr(d, "data"));
   json_object_put(d);
@@ -361,7 +384,7 @@ int session(Modem *m, const char *apn, const char *iface, const char *device,
     goto cleanup;
   }
   guint32 h4 = 0, h6 = 0;
-  r = start(m, apn, 4);
+  r = start(m, apn, 4, auth, username, password);
   h4 = good(r) ? value(r, "01") : 0;
   fprintf(stderr, "IPv4 start: %s\n", json_object_to_json_string(r));
   json_object_put(r);
@@ -370,7 +393,7 @@ int session(Modem *m, const char *apn, const char *iface, const char *device,
     goto cleanup;
   }
   if (bind_wds(&v6, ep, 6)) {
-    r = start(&v6, apn, 6);
+    r = start(&v6, apn, 6, auth, username, password);
     h6 = good(r) ? value(r, "01") : 0;
     fprintf(stderr, "IPv6 start: %s\n",
             json_object_to_json_string(

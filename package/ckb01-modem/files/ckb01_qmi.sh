@@ -9,13 +9,24 @@ proto_ckb01_qmi_init_config() {
  no_device=1
  available=1
  proto_config_add_string apn
+ proto_config_add_string auth
+ proto_config_add_string username
+ proto_config_add_string password
  proto_config_add_string endpoint
  proto_config_add_int metric
 }
 proto_ckb01_qmi_setup() {
- local interface="$1" apn endpoint metric
- json_get_vars apn endpoint metric
+ local interface="$1" apn auth username password endpoint metric
+ json_get_vars apn auth username password endpoint metric
  [ -n "$apn" ] || apn=3gnet
+ if [ "$apn" = plus.4g ] && [ -z "$auth" ] && [ -z "$username" ] && [ -z "$password" ]; then
+  auth=chap; username=plus; password=4g
+ fi
+ [ -n "$auth" ] || auth=none
+ case "$auth" in
+  none|pap|chap|both|0|1|2|3) :;;
+  *) auth=chap ;;
+ esac
  local gate="${CKB01_MODEM_STATE_DIR:-/tmp}/ckb01-modem-ready.json" key
  for key in ok management qmi qrtr; do
   if [ "$(jsonfilter -i "$gate" -e "@.$key" 2>/dev/null)" != true ]; then
@@ -31,7 +42,7 @@ proto_ckb01_qmi_setup() {
   logger -t ckb01-modem 'CKB01 measured endpoint is PCIe type=3/interface=4; refusing a different endpoint'
   return 1;;
  esac
- proto_run_command "$interface" /usr/sbin/ckb01-session "$interface" "$apn" "$endpoint"
+ proto_run_command "$interface" /usr/sbin/ckb01-session "$interface" "$apn" "$endpoint" "$auth" "$username" "$password"
 }
 proto_ckb01_qmi_teardown() {
  proto_kill_command "$1" 15

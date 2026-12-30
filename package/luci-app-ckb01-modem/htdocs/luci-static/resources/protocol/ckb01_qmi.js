@@ -50,6 +50,26 @@ return network.registerProtocol('ckb01_qmi', {
 			return true;
 		};
 
+		o = s.taboption('general', form.ListValue, 'auth', _('Authentication'));
+		o.value('none', _('None'));
+		o.value('pap', _('PAP'));
+		o.value('chap', _('CHAP'));
+		o.value('both', _('PAP or CHAP'));
+		o.default = 'none';
+
+		o = s.taboption('general', form.Value, 'username', _('Username'));
+		o.depends('auth', 'pap');
+		o.depends('auth', 'chap');
+		o.depends('auth', 'both');
+		o.rmempty = true;
+
+		o = s.taboption('general', form.Value, 'password', _('Password'));
+		o.password = true;
+		o.depends('auth', 'pap');
+		o.depends('auth', 'chap');
+		o.depends('auth', 'both');
+		o.rmempty = true;
+
 		o = s.taboption('general', form.ListValue, 'endpoint', _('PCIe endpoint'),
 			_('Hardware-verified CKB01 endpoint is PCIe type 3 / interface 4.'));
 		o.value('4', _('4 (PCIe type 3 / interface 4)'));
