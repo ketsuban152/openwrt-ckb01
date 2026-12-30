@@ -87,9 +87,16 @@ fi
 
 # 1. OpenWrt tree: baiyunquan's 6.18 NSS + Wi-Fi stack at the pinned commit.
 if [ ! -d openwrt/.git ]; then
-  git clone --filter=blob:none "$OPENWRT_URL" openwrt
+  if [ -d openwrt ]; then
+    # The CI cache restores openwrt/dl and openwrt/.ccache before this
+    # script runs, leaving a non-empty directory without a repository.
+    git -C openwrt init -q
+    git -C openwrt remote add origin "$OPENWRT_URL"
+  else
+    git clone --filter=blob:none "$OPENWRT_URL" openwrt
+  fi
 fi
-git -C openwrt fetch --depth=1 origin "$PIN"
+git -C openwrt fetch --depth=1 --filter=blob:none origin "$PIN"
 git -C openwrt checkout -q --detach --force "$PIN"
 git -C openwrt reset -q --hard "$PIN"
 
