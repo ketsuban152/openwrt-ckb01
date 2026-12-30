@@ -116,13 +116,17 @@ git -C openwrt checkout -q "$PIN" -- \
   package/kernel/nss-wifi-drv/src/nss_redir.c \
   package/kernel/nss-wifi-drv/src/nss_flow.c
 rm -f openwrt/target/linux/qualcommax/dts/ipq8072-ckb01.dts
-rm -f openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch
+rm -f \
+  openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch \
+  openwrt/target/linux/qualcommax/patches-6.18/951-ckb01-mhi-diagnostics.patch
 
 git -C openwrt apply "$PWD/patches/0001-qualcommax-add-oppo-ckb01.patch"
 patch -p1 -d openwrt --batch --forward < "$PWD/patches/0002-generic-initramfs-usb-root.patch"
 patch -p1 -d openwrt --batch --forward < "$PWD/patches/0003-nss-wifi-drv-rmnet-redir.patch"
 cp patches/950-ckb01-sdx55-mhi.patch \
   openwrt/target/linux/qualcommax/patches-6.18/950-ckb01-sdx55-mhi.patch
+cp patches/951-ckb01-mhi-diagnostics.patch \
+  openwrt/target/linux/qualcommax/patches-6.18/951-ckb01-mhi-diagnostics.patch
 
 # Background CAC/radar detection for the offloaded NSS Wi-Fi stack.
 # The cfg80211/mac80211 update must precede the nss-wifi series, while the

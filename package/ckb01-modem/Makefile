@@ -15,9 +15,10 @@ define Package/ckb01-modem
 endef
 
 define Build/Prepare
-	mkdir -p $(PKG_BUILD_DIR)/src $(PKG_BUILD_DIR)/console
+	mkdir -p $(PKG_BUILD_DIR)/src $(PKG_BUILD_DIR)/console $(PKG_BUILD_DIR)/hb
 	$(CP) ./src/* $(PKG_BUILD_DIR)/src/
 	$(CP) ./console/* $(PKG_BUILD_DIR)/console/
+	$(CP) ./hb/* $(PKG_BUILD_DIR)/hb/
 endef
 
 define Build/Compile
@@ -33,6 +34,9 @@ define Build/Compile
 		-o $(PKG_BUILD_DIR)/ckb01-modemd $(TARGET_LDFLAGS) \
 		`$(STAGING_DIR_HOST)/bin/pkg-config --libs qmi-glib qrtr-glib gio-unix-2.0 json-c sqlite3` \
 		-lubus -lubox -lblobmsg_json
+	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -D_GNU_SOURCE -Wall -Wextra \
+		$(TARGET_CPPFLAGS) $(PKG_BUILD_DIR)/hb/ckb01-hb.c \
+		-o $(PKG_BUILD_DIR)/ckb01-hb $(TARGET_LDFLAGS)
 endef
 
 define Package/ckb01-modem/conffiles
@@ -41,8 +45,8 @@ define Package/ckb01-modem/conffiles
 endef
 
 define Package/ckb01-modem/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/netifd/proto $(1)/etc/init.d $(1)/etc/rc.d $(1)/usr/share/ckb01-modem/heartbeat
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ckb01-modem $(PKG_BUILD_DIR)/ckb01-modemd $(1)/usr/sbin/
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/netifd/proto $(1)/etc/init.d $(1)/etc/rc.d $(1)/usr/share/ckb01-modem
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ckb01-modem $(PKG_BUILD_DIR)/ckb01-modemd $(PKG_BUILD_DIR)/ckb01-hb $(1)/usr/sbin/
 	$(INSTALL_DIR) $(1)/etc/ckb01-modem $(1)/etc/config $(1)/lib/upgrade/keep.d
 	chmod 0700 $(1)/etc/ckb01-modem
 	$(INSTALL_CONF) ./files/ckb01-console.config $(1)/etc/config/ckb01-console
@@ -58,7 +62,6 @@ define Package/ckb01-modem/install
 	$(INSTALL_BIN) ./files/ckb01-n78-test $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/ckb01-modem-init $(1)/etc/init.d/ckb01-modem
 	$(INSTALL_BIN) ./files/ckb01-heartbeat-init $(1)/etc/init.d/ckb01-heartbeat
-	$(INSTALL_DATA) ./files/heartbeat-index.html $(1)/usr/share/ckb01-modem/heartbeat/index.html
 	$(LN) ../init.d/ckb01-heartbeat $(1)/etc/rc.d/S14ckb01-heartbeat
 	$(INSTALL_BIN) ./files/ckb01-modem-wait $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/ckb01-mhi-debug $(1)/usr/sbin/

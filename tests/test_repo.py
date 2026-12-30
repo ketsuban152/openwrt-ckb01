@@ -53,6 +53,16 @@ class TestKernelAndNssPatches(unittest.TestCase):
         self.assertIn("self_boot", s)
         self.assertIn("MHI_CHANNEL_CONFIG_UL(46, \"IP_SW0\"", s)
 
+    def test_mhi_diagnostics_patch(self):
+        s = read("patches/951-ckb01-mhi-diagnostics.patch")
+        self.assertIn("ckb01_diag.c", s)
+        self.assertIn("ckb01_poll", s)
+        self.assertIn("drivers/pci/controller/dwc/pcie-ckb01-msi.h", s)
+        self.assertIn("drivers/net/wwan/mhi_wwan_ctrl.c", s)
+        build = read("build.sh")
+        self.assertIn("patches/951-ckb01-mhi-diagnostics.patch", build)
+        self.assertIn("951-ckb01-mhi-diagnostics.patch", build.split("cp patches/951")[1])
+
     def test_usb_root_pivot(self):
         s = read("patches/0002-generic-initramfs-usb-root.patch")
         self.assertIn("AIR5ROOT", s)
@@ -122,6 +132,23 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("/usr/lib/ckb01-oem/runtime",
                       read("package/ckb01-oem-tools/files/oatprsync"))
 
+    def test_thrift_heartbeat_daemon(self):
+        init = read("package/ckb01-modem/files/ckb01-heartbeat-init")
+        self.assertIn("/usr/sbin/ckb01-hb", init)
+        self.assertNotIn("uhttpd", init)
+        self.assertNotIn("19888", init)
+        src = read("package/ckb01-modem/hb/ckb01-hb.c")
+        self.assertIn("MsgSendAndRecieve", src)
+        self.assertIn("HeartBeatSignal", src)
+        self.assertIn("#define PORT\t\t19888", src)
+        self.assertIn("#define INTERVAL\t9", src)
+        self.assertIn('#define SESSION_ID\t"424242"', src)
+        self.assertIn("#define REPLY_LEN\t(sizeof(reply) - 1)", src)
+        self.assertIn("\\x80\\x01\\x00\\x02", src)
+        mk = read("package/ckb01-modem/Makefile")
+        self.assertIn("$(PKG_BUILD_DIR)/hb/ckb01-hb.c", mk)
+        self.assertIn("$(PKG_BUILD_DIR)/ckb01-hb $(1)/usr/sbin/", mk)
+
     def test_legacy_lint_placeholders_stay_out_of_overlay(self):
         s = read("build.sh")
         for rel in (
@@ -151,6 +178,7 @@ class TestBuildConfiguration(unittest.TestCase):
         self.assertIn("0002-generic-initramfs-usb-root.patch", s)
         self.assertIn("0003-nss-wifi-drv-rmnet-redir.patch", s)
         self.assertIn("950-ckb01-sdx55-mhi.patch", s)
+        self.assertIn("951-ckb01-mhi-diagnostics.patch", s)
         self.assertIn("611-ckb01-cfg80211-mac80211-background-cac.patch", s)
         self.assertIn("919-ckb01-ath11k-background-radar.patch", s)
         self.assertIn("964-AP-use-background-radar-only-up-to-80-MHz.patch", s)
