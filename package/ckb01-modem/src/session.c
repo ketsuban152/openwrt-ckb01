@@ -404,8 +404,13 @@ int session(Modem *m, const char *apn, const char *iface, const char *device,
     json_object *t = NULL;
     json_object_object_get_ex(r, "tlvs", &t);
     const char *reason = jstr(t, "11");
-    if (!strcmp(reason, "06003200"))
+    /* 3GPP ipv4-only-allowed (type 6/50) or internal IP version mismatch
+     * (type 2/231, observed on SoftBank plus.4g). Keep IPv4 running. */
+    if (!strcmp(reason, "06003200") || !strcmp(reason, "0200e700"))
       fallback = true;
+    if (fallback)
+      fprintf(stderr, "IPv6 start rejected as IPv4-only (reason %s); continuing IPv4-only\n",
+              reason);
     json_object_put(r);
     if (!h6 && !fallback) {
       end(m, h4);
