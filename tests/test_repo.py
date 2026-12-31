@@ -157,6 +157,7 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("qmi_message_add_raw_tlv(q, 0x18", src)
         self.assertIn('!strcmp(reason, "06003200")', src)
         self.assertIn('!strcmp(reason, "0200e700")', src)
+        self.assertIn('!strcmp(reason, "0200d200")', src)
         self.assertIn("IPv6 start rejected as IPv4-only", src)
         ui = read(
             "package/luci-app-ckb01-modem/htdocs/luci-static/resources/"

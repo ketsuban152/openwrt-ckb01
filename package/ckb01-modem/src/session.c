@@ -404,9 +404,11 @@ int session(Modem *m, const char *apn, const char *iface, const char *device,
     json_object *t = NULL;
     json_object_object_get_ex(r, "tlvs", &t);
     const char *reason = jstr(t, "11");
-    /* 3GPP ipv4-only-allowed (type 6/50) or internal IP version mismatch
-     * (type 2/231, observed on SoftBank plus.4g). Keep IPv4 running. */
-    if (!strcmp(reason, "06003200") || !strcmp(reason, "0200e700"))
+    /* 3GPP ipv4-only-allowed (type 6/50), internal IP version mismatch on
+     * SoftBank plus.4g (type 2/231), or Docomo spmode IPv4-only fallback
+     * (type 2/210 when the IPv4 PDN is already active). Keep IPv4 running. */
+    if (!strcmp(reason, "06003200") || !strcmp(reason, "0200e700") ||
+        !strcmp(reason, "0200d200"))
       fallback = true;
     if (fallback)
       fprintf(stderr, "IPv6 start rejected as IPv4-only (reason %s); continuing IPv4-only\n",
