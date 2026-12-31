@@ -212,6 +212,31 @@ static guint8 auth_code(const char *auth) {
     return 3;
   return 2;
 }
+static bool ensure_profile_apn(Modem *m, const char *apn) {
+  /* Attach uses the modem's default 3GPP profile; keep its APN aligned with
+   * the configured interface APN (Docomo rejects an empty attach APN). */
+  const guint8 profile1[2] = {0x00, 0x01};
+  QmiMessage *q = request(m, 1, 0x2b, NULL);
+  if (!q)
+    return false;
+  qmi_message_add_raw_tlv(q, 0x01, profile1, sizeof(profile1), NULL);
+  json_object *r = run(m, q), *t = NULL;
+  json_object_object_get_ex(r, "tlvs", &t);
+  bool same = good(r) && !strcmp(jstr(t, "14"), apn);
+  json_object_put(r);
+  if (same)
+    return true;
+  q = request(m, 1, 0x28, NULL);
+  if (!q)
+    return false;
+  qmi_message_add_raw_tlv(q, 0x14, (const guint8 *)apn, strlen(apn), NULL);
+  qmi_message_add_raw_tlv(q, 0x01, profile1, sizeof(profile1), NULL);
+  r = run(m, q);
+  bool ok = good(r);
+  fprintf(stderr, "APN profile1 sync: %s\n", json_object_to_json_string(r));
+  json_object_put(r);
+  return ok;
+}
 static json_object *start(Modem *m, const char *apn, unsigned family,
                           const char *auth, const char *username,
                           const char *password) {
@@ -373,6 +398,9 @@ int session(Modem *m, const char *apn, const char *iface, const char *device,
     goto cleanup;
   if (!bind_wds(m, ep, 4))
     goto cleanup;
+  if (!ensure_profile_apn(m, apn)) {
+    fprintf(stderr, "failed to align default 3GPP profile APN; continuing\n");
+  }
   Modem v6;
   GError *error = NULL;
   bool opened = modem_open(&v6, device, &error);
