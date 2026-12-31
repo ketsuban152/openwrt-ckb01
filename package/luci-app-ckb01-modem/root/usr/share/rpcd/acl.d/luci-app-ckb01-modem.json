@@ -18,6 +18,9 @@
         "ckb01.radio": [
           "read",
           "status"
+        ],
+        "ckb01.sim": [
+          "status"
         ]
       }
     },
@@ -34,6 +37,11 @@
           "apply",
           "restore",
           "defaults"
+        ],
+        "ckb01.sim": [
+          "slot",
+          "profile",
+          "mode"
         ]
       }
     }

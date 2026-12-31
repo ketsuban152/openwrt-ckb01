@@ -34,6 +34,45 @@ GByteArray *hex_decode(const char *s, GError **e) {
   }
   return b;
 }
+void air_text(json_object *, const char *, const char *);
+void air_num(json_object *, const char *, int64_t);
+void air_bool(json_object *, const char *, gboolean);
+json_object *air_ok(void) {
+  json_object *o = json_object_new_object();
+  air_bool(o, "ok", TRUE);
+  return o;
+}
+void air_text(json_object *o, const char *k, const char *v) {
+  json_object_object_add(o, k, json_object_new_string(v ? v : ""));
+}
+void air_num(json_object *o, const char *k, int64_t n) {
+  json_object_object_add(o, k, json_object_new_int64(n));
+}
+void air_bool(json_object *o, const char *k, gboolean b) {
+  json_object_object_add(o, k, json_object_new_boolean(b));
+}
+const char *air_str(json_object *o, const char *k) {
+  json_object *v = NULL;
+  return o && json_object_object_get_ex(o, k, &v) && v
+             ? json_object_get_string(v)
+             : "";
+}
+int64_t air_int(json_object *o, const char *k) {
+  json_object *v = NULL;
+  return o && json_object_object_get_ex(o, k, &v) ? json_object_get_int64(v)
+                                                  : 0;
+}
+json_object *air_error(const char *code, const char *msg) {
+  json_object *o = json_object_new_object();
+  air_bool(o, "ok", FALSE);
+  air_text(o, "code", code);
+  air_text(o, "error", msg);
+  return o;
+}
+GByteArray *air_unhex(const char *s) {
+  return s ? hex_decode(s, NULL) : NULL;
+}
+char *air_hex(const void *p, size_t n) { return hex_encode(p, n); }
 json_object *failure(const char *s) {
   json_object *o = json_object_new_object();
   json_object_object_add(o, "ok", json_object_new_boolean(false));
@@ -233,4 +272,221 @@ void addhex(QmiMessage *m, guint8 t, const char *s) {
     qmi_message_add_raw_tlv(m, t, b->data, b->len, NULL);
     g_byte_array_unref(b);
   }
+}
+static const char *card_state_name(unsigned s) {
+  switch (s) {
+  case 0: return "absent";
+  case 1: return "present";
+  case 2: return "error";
+  default: return "unknown";
+  }
+}
+static const char *app_state_name(unsigned s) {
+  switch (s) {
+  case 0: return "unknown";
+  case 1: return "detected";
+  case 2: return "pin_required";
+  case 3: return "puk_required";
+  case 4: return "check_personalization";
+  case 5: return "pin1_blocked";
+  case 6: return "illegal";
+  case 7: return "ready";
+  default: return "unknown";
+  }
+}
+json_object *sim_card_status_decode(const char *hex) {
+  GByteArray *b = hex_decode(hex, NULL);
+  json_object *o = NULL;
+  if (!b)
+    return air_error("INVALID_SIM", "Malformed SIM card status");
+  const guint8 *v = b->data;
+  size_t n = b->len, off = 9;
+  if (n < 9)
+    goto bad;
+  o = air_ok();
+  unsigned g = le16(v);
+  air_num(o, "active_slot", g == 0xffff ? 0 : ((g >> 8) + 1));
+  air_num(o, "active_app", g == 0xffff ? 0 : (g & 0xff) + 1);
+  unsigned nc = v[8];
+  json_object *cards = json_object_new_array();
+  json_object_object_add(o, "cards", cards);
+  for (unsigned i = 0; i < nc; i++) {
+    if (off + 6 > n)
+      goto bad;
+    json_object *c = json_object_new_object();
+    air_num(c, "slot", i + 1);
+    air_num(c, "state", v[off]);
+    air_text(c, "state_name", card_state_name(v[off]));
+    air_num(c, "error", v[off + 4]);
+    unsigned na = v[off + 5];
+    off += 6;
+    json_object *apps = json_object_new_array();
+    json_object_object_add(c, "apps", apps);
+    for (unsigned j = 0; j < na; j++) {
+      if (off + 7 > n) {
+        json_object_put(c);
+        goto bad;
+      }
+      unsigned type = v[off], st = v[off + 1], ps = v[off + 2],
+               pf = v[off + 3], al = v[off + 6];
+      if (off + 7 + al + 7 > n) {
+        json_object_put(c);
+        goto bad;
+      }
+      json_object *a = json_object_new_object();
+      air_num(a, "index", j + 1);
+      air_num(a, "type", type);
+      air_num(a, "state", st);
+      air_text(a, "state_name", app_state_name(st));
+      air_num(a, "perso_state", ps);
+      air_num(a, "perso_feature", pf);
+      air_num(a, "aid_len", al);
+      char *aid = hex_encode(v + off + 7, al);
+      air_text(a, "aid", aid);
+      g_free(aid);
+      air_num(a, "pin1_state", v[off + 7 + al + 1]);
+      air_num(a, "pin2_state", v[off + 7 + al + 4]);
+      json_object_array_add(apps, a);
+      off += 7 + al + 7;
+    }
+    json_object_array_add(cards, c);
+  }
+  g_byte_array_unref(b);
+  return o;
+bad:
+  if (o)
+    json_object_put(o);
+  g_byte_array_unref(b);
+  return air_error("INVALID_SIM", "Malformed SIM card status");
+}
+json_object *sim_slot_status_decode(const char *hex) {
+  GByteArray *b = hex_decode(hex, NULL);
+  json_object *o = NULL;
+  if (!b)
+    return air_error("INVALID_SLOT", "Malformed SIM slot status");
+  const guint8 *v = b->data;
+  size_t n = b->len, off = 1;
+  if (n < 1)
+    goto bad;
+  o = air_ok();
+  unsigned ns = v[0];
+  json_object *slots = json_object_new_array();
+  json_object_object_add(o, "slots", slots);
+  for (unsigned i = 0; i < ns; i++) {
+    if (off + 10 > n)
+      goto bad;
+    guint32 cs = le32(v + off), st = le32(v + off + 4);
+    unsigned l = v[off + 8], il = v[off + 9];
+    if (off + 10 + il > n)
+      goto bad;
+    json_object *x = json_object_new_object();
+    air_num(x, "physical", i + 1);
+    air_num(x, "card_state", cs);
+    air_bool(x, "card_present", cs == 2);
+    air_num(x, "slot_state", st);
+    air_bool(x, "active", st == 1);
+    air_num(x, "logical", l);
+    json_object_array_add(slots, x);
+    off += 10 + il;
+  }
+  g_byte_array_unref(b);
+  return o;
+bad:
+  if (o)
+    json_object_put(o);
+  g_byte_array_unref(b);
+  return air_error("INVALID_SLOT", "Malformed SIM slot status");
+}
+static gboolean ber_next(const guint8 *v, size_t n, size_t *off,
+                         unsigned *tag, const guint8 **val, size_t *len) {
+  size_t i = *off;
+  if (i >= n)
+    return FALSE;
+  *tag = v[i++];
+  if ((*tag & 0x1f) == 0x1f) {
+    if (i >= n)
+      return FALSE;
+    *tag = (*tag << 8) | v[i++];
+  }
+  if (i >= n)
+    return FALSE;
+  size_t l = v[i++];
+  if (l & 0x80) {
+    unsigned k = (unsigned)(l & 0x7f);
+    if (!k || k > 2 || i + k > n)
+      return FALSE;
+    l = 0;
+    while (k--)
+      l = (l << 8) | v[i++];
+  }
+  if (l > n - i)
+    return FALSE;
+  *val = v + i;
+  *len = l;
+  *off = i + l;
+  return TRUE;
+}
+static gboolean ef_dir_children(const guint8 *v, size_t n, json_object *cur) {
+  size_t off = 0;
+  while (off < n) {
+    unsigned tag;
+    const guint8 *val;
+    size_t len;
+    if (!ber_next(v, n, &off, &tag, &val, &len))
+      return FALSE;
+    if (tag == 0x61) {
+      if (!ef_dir_children(val, len, cur))
+        return FALSE;
+    } else if (tag == 0x4f) {
+      char *h = hex_encode(val, len);
+      air_text(cur, "aid", h);
+      g_free(h);
+    } else if (tag == 0x50) {
+      char *s = g_strndup((const char *)val, len);
+      for (char *p = s; *p; p++)
+        if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7f)
+          *p = '?';
+      air_text(cur, "label", s);
+      g_free(s);
+    }
+  }
+  return TRUE;
+}
+json_object *sim_ef_dir_decode(const char *hex) {
+  GByteArray *b = hex_decode(hex, NULL);
+  if (!b)
+    return air_error("INVALID_DIR", "Malformed EF_DIR record");
+  const guint8 *v = b->data;
+  size_t blen = b->len, n = 0;
+  json_object *o = air_ok();
+  json_object *arr = json_object_new_array();
+  json_object_object_add(o, "profiles", arr);
+  if (blen >= 2) {
+    size_t l = le16(v);
+    v += 2;
+    n = l <= blen - 2 ? l : blen - 2;
+  }
+  size_t off = 0;
+  while (off < n) {
+    unsigned tag;
+    const guint8 *val;
+    size_t len, start = off;
+    if (!ber_next(v, n, &off, &tag, &val, &len)) {
+      off = start + 1;
+      continue;
+    }
+    if (tag != 0x61)
+      continue;
+    json_object *cur = json_object_new_object();
+    if (!ef_dir_children(val, len, cur)) {
+      json_object_put(cur);
+      continue;
+    }
+    if (*air_str(cur, "aid"))
+      json_object_array_add(arr, cur);
+    else
+      json_object_put(cur);
+  }
+  g_byte_array_unref(b);
+  return o;
 }

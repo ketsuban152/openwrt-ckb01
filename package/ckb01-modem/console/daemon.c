@@ -2,6 +2,7 @@
  * Dedicated Air 5 management. WDS remains owned by ckb01-session/CLI.
  */
 #include "daemon.h"
+#include "modem.h"
 #include <glib-unix.h>
 #include <libubox/blobmsg_json.h>
 #include <signal.h>
@@ -55,7 +56,8 @@ AirJob *air_job_new(AirService *s, const char *action) {
     gpointer k, v;
     g_hash_table_iter_init(&it, s->jobs);
     while (g_hash_table_iter_next(&it, &k, &v))
-      if (!air_job_running(v) && v != s->cell_job && v != s->radio_job) {
+      if (!air_job_running(v) && v != s->cell_job && v != s->radio_job &&
+          v != s->sim_job) {
         char *dir=g_build_filename(s->state_dir,"ckb01-jobs",NULL),*file=g_build_filename(dir,k,NULL);
         unlink(file);g_free(file);g_free(dir);
         g_hash_table_iter_remove(&it);
@@ -124,6 +126,8 @@ static void jobs_load(AirService *s) {
     if(g_str_has_prefix(a,"radio_")&&(!s->radio_job||air_int(state,"started_at")>=air_int(s->radio_job->state,"started_at")))s->radio_job=j;
     if((!strcmp(a,"scan")||!strcmp(a,"lock")||!strcmp(a,"clear")||!strcmp(a,"recover"))&&
        (!s->cell_job||air_int(state,"started_at")>=air_int(s->cell_job->state,"started_at")))s->cell_job=j;
+    if(g_str_has_prefix(a,"sim_")&&
+       (!s->sim_job||air_int(state,"started_at")>=air_int(s->sim_job->state,"started_at")))s->sim_job=j;
   }
   g_dir_close(dir);g_free(path);g_free(boot);
 }
@@ -253,6 +257,8 @@ static void cell_done(GObject *obj, GAsyncResult *res, gpointer data) {
     air_num(j->service->radio,"observed_at",time(NULL));
     char *p=g_strdup_printf("%s/ckb01-radio-%s.json",j->service->state_dir,j->id);unlink(p);g_free(p);}
   air_job_finish(j, o);
+  if (g_str_has_prefix(air_str(j->state, "action"), "sim_"))
+    air_sim_refresh(j->service);
   g_clear_object(&j->process);
   g_clear_error(&e);
   g_free(out);
@@ -325,6 +331,7 @@ static json_object *cell_start(AirService *s, json_object *args) {
   if(strcmp(action,"recover")&&*rat&&strcmp(rat,"lte")&&strcmp(rat,"nr"))return air_error("INVALID_RAT","Invalid radio technology");
   if(air_job_running(s->radio_job))return air_error("BUSY","Radio configuration is running");
   if(air_job_running(s->cell_job))return air_error("BUSY","Cell operation is running");
+  if(air_job_running(s->sim_job))return air_error("BUSY","SIM operation is running");
   if(!s->control_ready)return air_error("TRANSPORT_OFFLINE","Control transport is not ready");
   if(strcmp(action,"recover")&&(*rat&&strcmp(rat,lte?"lte":"nr")))return air_error("STATE_CHANGED","Connection changed; refresh the page");
   unsigned band=air_int(args,"band");if(!band)band=air_int(serv,"band");
@@ -396,6 +403,203 @@ static void poll_cell(AirService *s) {
     g_subprocess_communicate_utf8_async(p, NULL, NULL, poll_cell_done, s);
   }
 }
+static json_object *raw_decoded(json_object *raw, const char *key,
+                                json_object *(*decode)(const char *)) {
+  json_object *tlvs = NULL;
+  if (!raw || !json_object_object_get_ex(raw, "tlvs", &tlvs) || !tlvs)
+    return NULL;
+  const char *h = air_str(tlvs, key);
+  if (!*h)
+    return NULL;
+  json_object *o = decode(h);
+  if (!air_int(o, "ok")) {
+    json_object_put(o);
+    return NULL;
+  }
+  return o;
+}
+static json_object *sim_status(AirService *s) {
+  json_object *o = air_ok(), *sim = NULL, *slots_raw = NULL;
+  air_bool(o, "control_ready", s->control_ready);
+  air_text(o, "mode", s->sim_mode);
+  json_object_object_add(
+      o, "job",
+      s->sim_job ? json_object_get(s->sim_job->state)
+                 : json_tokener_parse("{\"state\":\"idle\"}"));
+  json_object_object_get_ex(s->cache, "sim", &sim);
+  json_object_object_get_ex(s->cache, "sim_slots", &slots_raw);
+  json_object *slots = raw_decoded(slots_raw, "10", sim_slot_status_decode);
+  json_object *cards = raw_decoded(sim, "10", sim_card_status_decode);
+  json_object_object_add(o, "slots", slots ? slots : json_object_new_array());
+  json_object_object_add(o, "card", cards ? cards : json_object_new_object());
+  unsigned active = 0;
+  if (slots) {
+    json_object *arr = NULL;
+    if (json_object_object_get_ex(slots, "slots", &arr))
+      for (size_t i = 0; i < json_object_array_length(arr); i++) {
+        json_object *x = json_object_array_get_idx(arr, i);
+        if (air_int(x, "active")) {
+          active = air_int(x, "physical");
+          break;
+        }
+      }
+  }
+  if (!active && cards)
+    active = air_int(cards, "active_slot");
+  air_num(o, "active_slot", active);
+  json_object *profiles = json_object_new_array();
+  json_object_object_add(o, "profiles", profiles);
+  json_object *dir = json_object_new_array();
+  const char *dnames[2] = {"sim_dir1", "sim_dir2"};
+  for (int r = 0; r < 2; r++) {
+    json_object *raw = NULL;
+    json_object_object_get_ex(s->cache, dnames[r], &raw);
+    json_object *d = raw_decoded(raw, "11", sim_ef_dir_decode);
+    if (!d)
+      continue;
+    json_object *arr = NULL;
+    if (json_object_object_get_ex(d, "profiles", &arr))
+      for (size_t i = 0; i < json_object_array_length(arr); i++) {
+        json_object *e = json_object_array_get_idx(arr, i);
+        json_object *copy =
+            json_tokener_parse(json_object_to_json_string(e));
+        air_num(copy, "record", r + 1);
+        json_object_array_add(dir, copy);
+      }
+    json_object_put(d);
+  }
+  if (cards) {
+    json_object *cs = NULL;
+    if (json_object_object_get_ex(cards, "cards", &cs))
+      for (size_t i = 0; i < json_object_array_length(cs); i++) {
+        json_object *c = json_object_array_get_idx(cs, i);
+        json_object *apps = NULL;
+        if (!json_object_object_get_ex(c, "apps", &apps))
+          continue;
+        for (size_t j = 0; j < json_object_array_length(apps); j++) {
+          json_object *a = json_object_array_get_idx(apps, j);
+          json_object *p = json_object_new_object();
+          air_num(p, "slot", air_int(c, "slot"));
+          air_num(p, "app_index", air_int(a, "index"));
+          air_text(p, "aid", air_str(a, "aid"));
+          air_num(p, "state", air_int(a, "state"));
+          air_text(p, "state_name", air_str(a, "state_name"));
+          air_num(p, "type", air_int(a, "type"));
+          air_bool(p, "active",
+                   air_int(a, "index") == air_int(cards, "active_app") &&
+                       air_int(c, "slot") == air_int(cards, "active_slot"));
+          air_text(p, "label", "");
+          air_bool(p, "listed", FALSE);
+          for (size_t k = 0; k < json_object_array_length(dir); k++) {
+            json_object *d = json_object_array_get_idx(dir, k);
+            if (!g_ascii_strcasecmp(air_str(d, "aid"), air_str(a, "aid"))) {
+              if (*air_str(d, "label"))
+                air_text(p, "label", air_str(d, "label"));
+              air_bool(p, "listed", TRUE);
+              air_num(p, "record", air_int(d, "record"));
+              break;
+            }
+          }
+          json_object_array_add(profiles, p);
+        }
+      }
+  }
+  for (size_t k = 0; k < json_object_array_length(dir); k++) {
+    json_object *d = json_object_array_get_idx(dir, k);
+    const char *aid = air_str(d, "aid");
+    if (!*aid)
+      continue;
+    gboolean found = FALSE;
+    for (size_t j = 0; j < json_object_array_length(profiles); j++)
+      if (!g_ascii_strcasecmp(
+              air_str(json_object_array_get_idx(profiles, j), "aid"), aid)) {
+        found = TRUE;
+        break;
+      }
+    if (found)
+      continue;
+    json_object *p = json_object_new_object();
+    air_num(p, "slot", active ? active : 1);
+    air_num(p, "app_index", 0);
+    air_text(p, "aid", aid);
+    air_text(p, "label", air_str(d, "label"));
+    air_num(p, "state", 0);
+    air_text(p, "state_name", "not_detected");
+    air_num(p, "type", 0);
+    air_bool(p, "active", FALSE);
+    air_bool(p, "listed", TRUE);
+    air_num(p, "record", air_int(d, "record"));
+    json_object_array_add(profiles, p);
+  }
+  json_object_put(dir);
+  if (slots)
+    json_object_put(slots);
+  if (cards)
+    json_object_put(cards);
+  return o;
+}
+static json_object *sim_start(AirService *s, const char *method,
+                              json_object *args) {
+  if (!strcmp(method, "mode")) {
+    const char *mode = air_str(args, "mode");
+    if (strcmp(mode, "manual") && strcmp(mode, "auto"))
+      return air_error("INVALID_MODE", "Mode must be manual or auto");
+    g_strlcpy(s->sim_mode, mode, sizeof(s->sim_mode));
+    s->sim_auto_tried = 0;
+    if (!strcmp(mode, "auto"))
+      air_sim_refresh(s);
+    json_object *o = air_ok();
+    air_text(o, "mode", s->sim_mode);
+    return o;
+  }
+  if (!s->control_ready)
+    return air_error("TRANSPORT_OFFLINE", "Control transport is not ready");
+  if (air_job_running(s->radio_job) || air_job_running(s->cell_job) ||
+      air_job_running(s->sim_job))
+    return air_error("BUSY", "Another modem operation is running");
+  int slot = (int)air_int(args, "slot");
+  if (slot < 1 || slot > 5)
+    return air_error("INVALID_SLOT", "Invalid SIM slot");
+  char slot_text[20], aid[80] = {0};
+  g_snprintf(slot_text, sizeof(slot_text), "%d", slot);
+  if (!strcmp(method, "profile")) {
+    const char *a = air_str(args, "aid");
+    size_t n = strlen(a);
+    if (n < 2 || n > 64 || (n & 1))
+      return air_error("INVALID_AID", "Invalid USIM application id");
+    for (size_t i = 0; i < n; i++)
+      if (!g_ascii_isxdigit(a[i]))
+        return air_error("INVALID_AID", "Invalid USIM application id");
+    g_strlcpy(aid, a, sizeof(aid));
+  } else if (strcmp(method, "slot"))
+    return air_error("INVALID_ACTION", "Unknown SIM action");
+  const char *action = !strcmp(method, "slot") ? "sim_slot" : "sim_profile";
+  AirJob *j = air_job_new(s, action);
+  s->sim_job = j;
+  GError *e = NULL;
+  GSubprocessLauncher *l = g_subprocess_launcher_new(
+      G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+  const char *argv[6];
+  int k = 0;
+  argv[k++] = s->cli_path;
+  argv[k++] = "sim";
+  argv[k++] = method;
+  argv[k++] = slot_text;
+  if (!strcmp(method, "profile"))
+    argv[k++] = aid;
+  argv[k] = NULL;
+  j->process = g_subprocess_launcher_spawnv(l, argv, &e);
+  g_object_unref(l);
+  if (!j->process) {
+    air_job_finish(j, air_error("SIM_WORKER",
+                                e ? e->message : "Cannot start worker"));
+    g_clear_error(&e);
+    return job_ack(j);
+  }
+  air_job_phase(j, "starting");
+  g_subprocess_communicate_utf8_async(j->process, NULL, NULL, cell_done, j);
+  return job_ack(j);
+}
 enum {
   P_ACTION,
   P_RAT,
@@ -406,6 +610,9 @@ enum {
   P_ID,
   P_CONFIG,
   P_CLEAR_CELL,
+  P_SLOT,
+  P_AID,
+  P_MODE,
   __P_MAX
 };
 static const struct blobmsg_policy policy[__P_MAX] = {
@@ -417,7 +624,10 @@ static const struct blobmsg_policy policy[__P_MAX] = {
     [P_SCS] = {.name = "scs", .type = BLOBMSG_TYPE_INT32},
     [P_ID] = {.name = "id", .type = BLOBMSG_TYPE_STRING},
     [P_CONFIG] = {.name="config",.type=BLOBMSG_TYPE_TABLE},
-    [P_CLEAR_CELL] = {.name="clear_cell_lock",.type=BLOBMSG_TYPE_BOOL}};
+    [P_CLEAR_CELL] = {.name="clear_cell_lock",.type=BLOBMSG_TYPE_BOOL},
+    [P_SLOT] = {.name = "slot", .type = BLOBMSG_TYPE_INT32},
+    [P_AID] = {.name = "aid", .type = BLOBMSG_TYPE_STRING},
+    [P_MODE] = {.name = "mode", .type = BLOBMSG_TYPE_STRING}};
 static int dispatch(struct ubus_context *bus, struct ubus_object *obj,
                     struct ubus_request_data *req, const char *method,
                     struct blob_attr *msg) {
@@ -451,12 +661,17 @@ static int dispatch(struct ubus_context *bus, struct ubus_object *obj,
                       : json_tokener_parse("{\"state\":\"idle\"}");
     else
       o = cell_start(s, a);
+  } else if (!strcmp(obj->name, "ckb01.sim")) {
+    if (!strcmp(method, "status"))
+      o = sim_status(s);
+    else
+      o = sim_start(s, method, a);
   } else if (!strcmp(obj->name, "ckb01.job")) {
     AirJob *j = g_hash_table_lookup(s->jobs, air_str(a, "id"));
     if (!j)
       o = air_error("NOT_FOUND", "No such job");
     else if (!strcmp(method, "cancel")) {
-      if ((j == s->cell_job||j==s->radio_job) && j->process) {
+      if ((j == s->cell_job||j==s->radio_job||j==s->sim_job) && j->process) {
         child_term(j);
         o = job_ack(j);
       } else
@@ -484,11 +699,14 @@ static const struct ubus_method cell_methods[] = {
     METHOD("status"), METHOD("job"), METHOD("start")};
 static const struct ubus_method job_methods[] = {METHOD("get"),
                                                  METHOD("cancel")};
+static const struct ubus_method sim_methods[] = {
+    METHOD("status"), METHOD("slot"), METHOD("profile"), METHOD("mode")};
 static struct ubus_object_type types[] = {
     UBUS_OBJECT_TYPE("ckb01.modem", modem_methods),
     UBUS_OBJECT_TYPE("ckb01.cell", cell_methods),
     UBUS_OBJECT_TYPE("ckb01.job", job_methods),
-    UBUS_OBJECT_TYPE("ckb01.radio",radio_methods)};
+    UBUS_OBJECT_TYPE("ckb01.radio",radio_methods),
+    UBUS_OBJECT_TYPE("ckb01.sim", sim_methods)};
 static struct ubus_object objects[] = {
     {.name = "ckb01.modem",
      .type = &types[0],
@@ -502,7 +720,8 @@ static struct ubus_object objects[] = {
      .type = &types[2],
      .methods = job_methods,
      .n_methods = G_N_ELEMENTS(job_methods)},
-    {.name="ckb01.radio",.type=&types[3],.methods=radio_methods,.n_methods=G_N_ELEMENTS(radio_methods)}};
+    {.name="ckb01.radio",.type=&types[3],.methods=radio_methods,.n_methods=G_N_ELEMENTS(radio_methods)},
+    {.name="ckb01.sim",.type=&types[4],.methods=sim_methods,.n_methods=G_N_ELEMENTS(sim_methods)}};
 static void bus_lost(struct ubus_context *c) {
   (void)c;
   service->bus_lost = TRUE;
@@ -544,7 +763,8 @@ static gboolean tick(gpointer data) {
   AirService *s = data;
   bus_connect(s);
   if (s->stopping) {
-    if (!air_job_running(s->cell_job) && !air_job_running(s->radio_job) && !s->qpending)
+    if (!air_job_running(s->cell_job) && !air_job_running(s->radio_job) &&
+        !air_job_running(s->sim_job) && !s->qpending)
       g_main_loop_quit(s->loop);
     return G_SOURCE_CONTINUE;
   }
@@ -557,7 +777,8 @@ static gboolean tick(gpointer data) {
 }
 static gboolean stop_drain(gpointer data) {
   AirService *s = data;
-  if (!air_job_running(s->cell_job) && !air_job_running(s->radio_job) && !s->qpending && !s->opening) {
+  if (!air_job_running(s->cell_job) && !air_job_running(s->radio_job) &&
+      !air_job_running(s->sim_job) && !s->qpending && !s->opening) {
     air_qmi_shutdown(s);
     g_main_loop_quit(s->loop);
     return G_SOURCE_REMOVE;
@@ -570,6 +791,7 @@ static gboolean stop_service(gpointer data) {
     s->stopping = TRUE;
     child_term(s->cell_job);
     child_term(s->radio_job);
+    child_term(s->sim_job);
     air_qmi_shutdown(s);
     if (stop_drain(s) == G_SOURCE_CONTINUE)
       g_timeout_add(100, stop_drain, s);
@@ -607,6 +829,7 @@ int main(int argc, char **argv) {
   if(!s.scs_records||!json_object_is_type(s.scs_records,json_type_array)){if(s.scs_records)json_object_put(s.scs_records);s.scs_records=json_object_new_array();}
   if(import_scs){json_object *raw=read_json(import_scs),*proof=air_scs_proof(raw);int rc=air_int(proof,"ok")?0:1;if(!rc)scs_add(&s,proof);g_print("%s\n",json_object_to_json_string(proof));json_object_put(proof);if(raw)json_object_put(raw);return rc;}
   s.cache = air_ok();
+  g_strlcpy(s.sim_mode, "manual", sizeof(s.sim_mode));
   s.radio=air_error("TRANSPORT_OFFLINE","Waiting for radio preferences");
   s.cell = air_error("TRANSPORT_OFFLINE", "Waiting for control transport");
   s.jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, job_free);

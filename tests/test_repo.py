@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Repository-level checks for the CKB01 USB feature set."""
 import hashlib
+import json
 import unittest
 from pathlib import Path
 
@@ -268,6 +269,54 @@ class TestOverlay(unittest.TestCase):
         self.assertTrue((REPO / "tools/initramfs-init").is_file())
         self.assertTrue(
             (REPO / "package/ckb01-heartbeat/src/ckb01-hb.c").is_file())
+
+
+class TestSimControl(unittest.TestCase):
+    def test_sim_backend(self):
+        codec = read("package/ckb01-modem/src/codec.c")
+        for fn in ("sim_card_status_decode", "sim_slot_status_decode",
+                   "sim_ef_dir_decode"):
+            self.assertIn(fn, codec)
+        transport = read("package/ckb01-modem/src/transport.c")
+        self.assertIn("json_object *sim_control(Modem *m, int argc, char **argv)", transport)
+        self.assertIn("request(m, 11, 0x46,", transport)
+        self.assertIn("request(m, 11, 0x38,", transport)
+        self.assertIn("request(m, 11, 0x21,", transport)
+        main = read("package/ckb01-modem/src/main.c")
+        self.assertIn("sim status|slot N|profile SLOT AID", main)
+        self.assertIn("sim_control(&m, argc - i, argv + i)", main)
+        qmi = read("package/ckb01-modem/console/qmi.c")
+        for token in ("air_sim_refresh", "sim_auto_check", "sim_read_record",
+                      "0x47", "0x21", "0x46"):
+            self.assertIn(token, qmi)
+        daemon = read("package/ckb01-modem/console/daemon.c")
+        for token in ('"ckb01.sim"', "sim_status", "sim_start", "sim_slot",
+                      "sim_profile", "sim_mode"):
+            self.assertIn(token, daemon)
+        console = REPO / "package/ckb01-modem/console"
+        self.assertFalse((console / "sim.c").exists())
+        self.assertFalse((REPO / "package/ckb01-modem/src/sim.c").exists())
+        self.assertIn("console/,daemon.c qmi.c wire.c metrics.c",
+                      read("package/ckb01-modem/Makefile"))
+
+    def test_sim_ui_and_acl(self):
+        api = read("package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+                   "ckb01/api.js")
+        for token in ("object:'ckb01.sim'", "simStatus", "simSlot",
+                      "simProfile", "simMode"):
+            self.assertIn(token, api)
+        ui = read("package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+                  "view/ckb01/overview.js")
+        for token in ("'Switch Slot'", "'Switch USIM'", "'Apply Mode'",
+                      "api.simStatus()", "api.simSlot(", "api.simProfile(",
+                      "api.simMode(", "Manual", "Auto"):
+            self.assertIn(token, ui)
+        acl = json.loads(read(
+            "package/luci-app-ckb01-modem/root/usr/share/rpcd/acl.d/"
+            "luci-app-ckb01-modem.json"))["luci-app-ckb01-modem"]
+        self.assertEqual(acl["read"]["ubus"]["ckb01.sim"], ["status"])
+        self.assertEqual(acl["write"]["ubus"]["ckb01.sim"],
+                         ["slot", "profile", "mode"])
 
 
 class TestBuildConfiguration(unittest.TestCase):

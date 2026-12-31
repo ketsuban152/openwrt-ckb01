@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -243,4 +244,200 @@ json_object *execute(Modem *m, QmiMessage *q, bool pdc, GError **e) {
       e, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
       "PDC response received but matching indication timed out");
   return NULL;
+}
+static const char *sim_tlv(json_object *o, const char *key) {
+  json_object *t = NULL;
+  return o && json_object_object_get_ex(o, "tlvs", &t) && t ? jstr(t, key) : "";
+}
+static QmiMessage *sim_read_record(Modem *m, guint8 session, guint16 record,
+                                   GError **e) {
+  QmiMessage *q = request(m, 11, 0x21, e);
+  if (!q)
+    return NULL;
+  guint8 si[2] = {session, 0};
+  guint8 fid[3] = {0x00, 0x2f, 0x00};
+  guint8 rr[4] = {record & 0xff, (guint8)(record >> 8), 0x3f, 0x00};
+  qmi_message_add_raw_tlv(q, 0x01, si, 2, NULL);
+  qmi_message_add_raw_tlv(q, 0x02, fid, 3, NULL);
+  qmi_message_add_raw_tlv(q, 0x03, rr, 4, NULL);
+  return q;
+}
+static json_object *sim_read_status(Modem *m, GError **e) {
+  json_object *o = air_ok();
+  GError *err = NULL;
+  QmiMessage *q = request(m, 11, 0x2f, &err);
+  json_object *r = q ? execute(m, q, false, &err) : NULL;
+  if (!r) {
+    if (err) {
+      if (e)
+        g_propagate_error(e, err);
+      else
+        g_clear_error(&err);
+    }
+    json_object_put(o);
+    return air_error("SIM_QUERY", "SIM status unavailable");
+  }
+  json_object *d = sim_card_status_decode(sim_tlv(r, "10"));
+  if (good(d))
+    json_object_object_add(o, "card", d);
+  else
+    json_object_put(d);
+  json_object_put(r);
+  g_clear_error(&err);
+  q = request(m, 11, 0x47, &err);
+  r = q ? execute(m, q, false, &err) : NULL;
+  unsigned active = 0;
+  if (r) {
+    d = sim_slot_status_decode(sim_tlv(r, "10"));
+    if (good(d)) {
+      json_object_object_add(o, "slots", d);
+      json_object *arr = NULL;
+      if (json_object_object_get_ex(d, "slots", &arr))
+        for (size_t i = 0; i < json_object_array_length(arr); i++) {
+          json_object *x = json_object_array_get_idx(arr, i);
+          if (air_int(x, "active")) {
+            active = air_int(x, "physical");
+            break;
+          }
+        }
+    } else
+      json_object_put(d);
+    json_object_put(r);
+  }
+  g_clear_error(&err);
+  json_object *dir = json_object_new_array();
+  json_object_object_add(o, "dir", dir);
+  guint8 session = active == 2 ? 7 : 6;
+  for (guint16 rec = 1; rec <= 2; rec++) {
+    q = sim_read_record(m, session, rec, &err);
+    r = q ? execute(m, q, false, &err) : NULL;
+    if (!r) {
+      g_clear_error(&err);
+      continue;
+    }
+    if (good(r)) {
+      d = sim_ef_dir_decode(sim_tlv(r, "11"));
+      if (good(d)) {
+        json_object *arr = NULL;
+        if (json_object_object_get_ex(d, "profiles", &arr))
+          for (size_t i = 0; i < json_object_array_length(arr); i++) {
+            json_object *e0 = json_object_array_get_idx(arr, i);
+            json_object *copy = json_tokener_parse(json_object_to_json_string(e0));
+            air_num(copy, "record", rec);
+            json_object_array_add(dir, copy);
+          }
+      }
+      json_object_put(d);
+    }
+    json_object_put(r);
+    g_clear_error(&err);
+  }
+  return o;
+}
+static int sim_slot_arg(const char *s) {
+  char *end = NULL;
+  long n = strtol(s, &end, 10);
+  return end && !*end && n >= 1 && n <= 5 ? (int)n : 0;
+}
+json_object *sim_control(Modem *m, int argc, char **argv) {
+  GError *e = NULL;
+  if (argc == 1 && !strcmp(argv[0], "status"))
+    return sim_read_status(m, &e);
+  if (argc == 2 && !strcmp(argv[0], "slot")) {
+    int target = sim_slot_arg(argv[1]);
+    if (!target)
+      return air_error("INVALID_SLOT", "Invalid SIM slot");
+    QmiMessage *q = request(m, 11, 0x47, &e);
+    json_object *r = q ? execute(m, q, false, &e) : NULL;
+    if (!r)
+      return air_error("SIM_QUERY", e ? e->message : "Slot status unavailable");
+    if (!good(r))
+      return r;
+    json_object *d = sim_slot_status_decode(sim_tlv(r, "10"));
+    json_object_put(r);
+    if (!good(d)) {
+      json_object_put(d);
+      return air_error("SIM_QUERY", "Malformed slot status");
+    }
+    json_object *arr = NULL, *selected = NULL;
+    unsigned logical = 0;
+    if (json_object_object_get_ex(d, "slots", &arr))
+      for (size_t i = 0; i < json_object_array_length(arr); i++) {
+        json_object *x = json_object_array_get_idx(arr, i);
+        if (air_int(x, "active")) {
+          logical = air_int(x, "logical");
+          if (air_int(x, "physical") == target)
+            selected = x;
+        }
+        if (air_int(x, "physical") == target && air_int(x, "card_present"))
+          selected = x;
+      }
+    if (!selected || !air_int(selected, "card_present")) {
+      json_object_put(d);
+      return air_error("SIM_SLOT_UNAVAILABLE", "Target SIM slot has no card");
+    }
+    if (air_int(selected, "active") || !logical) {
+      json_object_put(d);
+      json_object *o = air_ok();
+      air_text(o, "action", "slot");
+      air_num(o, "slot", target);
+      air_bool(o, "unchanged", TRUE);
+      return o;
+    }
+    json_object_put(d);
+    q = request(m, 11, 0x46, &e);
+    if (!q)
+      return air_error("SIM_WRITE", e ? e->message : "Switch slot unavailable");
+    add8(q, 0x01, logical);
+    add32(q, 0x02, target);
+    r = execute(m, q, false, &e);
+    if (!r)
+      return air_error("SIM_WRITE", e ? e->message : "Switch slot failed");
+    if (!good(r))
+      return r;
+    json_object *o = air_ok();
+    air_text(o, "action", "slot");
+    air_num(o, "slot", target);
+    air_num(o, "logical", logical);
+    json_object_object_add(o, "response", r);
+    return o;
+  }
+  if (argc == 3 && !strcmp(argv[0], "profile")) {
+    int slot = sim_slot_arg(argv[1]);
+    if (!slot)
+      return air_error("INVALID_SLOT", "Invalid SIM slot");
+    GByteArray *aid = hex_decode(argv[2], NULL);
+    if (!aid || !aid->len || aid->len > 32) {
+      if (aid)
+        g_byte_array_unref(aid);
+      return air_error("INVALID_AID", "Invalid USIM application id");
+    }
+    QmiMessage *q = request(m, 11, 0x38, &e);
+    if (!q) {
+      g_byte_array_unref(aid);
+      return air_error("SIM_WRITE", e ? e->message : "Profile switch unavailable");
+    }
+    guint8 change[2] = {0x00, 0x01};
+    qmi_message_add_raw_tlv(q, 0x01, change, 2, NULL);
+    GByteArray *app = g_byte_array_new();
+    guint8 sl = (guint8)slot, al = (guint8)aid->len;
+    g_byte_array_append(app, &sl, 1);
+    g_byte_array_append(app, &al, 1);
+    g_byte_array_append(app, aid->data, aid->len);
+    qmi_message_add_raw_tlv(q, 0x10, app->data, app->len, NULL);
+    g_byte_array_unref(app);
+    g_byte_array_unref(aid);
+    json_object *r = execute(m, q, false, &e);
+    if (!r)
+      return air_error("SIM_WRITE", e ? e->message : "Profile switch failed");
+    if (!good(r))
+      return r;
+    json_object *o = air_ok();
+    air_text(o, "action", "profile");
+    air_num(o, "slot", slot);
+    air_text(o, "aid", argv[2]);
+    json_object_object_add(o, "response", r);
+    return o;
+  }
+  return air_error("INVALID_ACTION", "Unknown SIM action");
 }

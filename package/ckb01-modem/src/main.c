@@ -15,6 +15,7 @@ static void usage(void) {
           "ckb01-modem decode SERVICE BODY_HEX"
           "\nckb01-modem [--device qrtr] cell status|scan|clear|lock PCI ARFCN SCS_KHZ BAND\n"
           "ckb01-modem [--device qrtr] cell lte-scan|lte-clear|lte-lock PCI ARFCN [PLMN]\n"
+          "ckb01-modem [--device qrtr] sim status|slot N|profile SLOT AID\n"
           "ckb01-modem radio-policy status|apply FILE|restore FILE|defaults FILE|boot|recover\n"
           "CKB01_BACKUP_DIR must refer to a USB directory for profile operations.\n");
 }
@@ -49,13 +50,15 @@ int main(int argc, char **argv) {
   bool transport_only = !strcmp(cmd, "probe") && i < argc &&
                         !strcmp(argv[i], "--transport-only");
   bool prof = !strcmp(cmd, "profile"), conn = !strcmp(cmd, "connect"),
-       policy = !strcmp(cmd,"radio-policy"), rf = !strcmp(cmd, "radio"), cell = !strcmp(cmd, "cell");
+       policy = !strcmp(cmd,"radio-policy"), rf = !strcmp(cmd, "radio"), cell = !strcmp(cmd, "cell"),
+       sim = !strcmp(cmd, "sim");
   if ((prof &&
        (i >= argc || (strcmp(argv[i], "cu") && strcmp(argv[i], "restore")))) ||
       (rf &&
        (i >= argc || (strcmp(argv[i], "n78") && strcmp(argv[i], "auto")))) ||
-      (!prof && !conn && !rf && !cell && !policy && strcmp(cmd, "probe") && strcmp(cmd, "status") &&
+      (!prof && !conn && !rf && !cell && !policy && !sim && strcmp(cmd, "probe") && strcmp(cmd, "status") &&
        strcmp(cmd, "discover")) ||
+      (sim && i >= argc) ||
       (conn && argc - i != 3 && argc - i != 6) ||
       ((!strcmp(cmd, "probe") || !strcmp(cmd, "status") ||
         !strcmp(cmd, "discover")) && argc - i != (transport_only ? 1 : 0))) {
@@ -85,7 +88,7 @@ int main(int argc, char **argv) {
   modem_signals();
   int lock = open("/var/lock/ckb01-modem.lock", O_CREAT | O_RDWR, 0600);
   bool locked = lock >= 0;
-  if (locked && (prof || conn || rf)) {
+  if (locked && (prof || conn || rf || sim)) {
     gint64 until = g_get_monotonic_time() + 30000000;
     while (flock(lock, LOCK_EX | LOCK_NB)) {
       if (modem_stopping || g_get_monotonic_time() >= until) {
@@ -128,6 +131,12 @@ int main(int argc, char **argv) {
     json_object *o = cell_control(&m, argc - i, argv + i);
     rc = good(o) ? 0 : 1;
     puts(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PRETTY));
+    json_object_put(o);
+  } else if (sim) {
+    m.timeout_s = 10;
+    json_object *o = sim_control(&m, argc - i, argv + i);
+    rc = good(o) ? 0 : 1;
+    puts(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
     json_object_put(o);
   } else if (prof) {
     const char *dir = g_getenv("CKB01_BACKUP_DIR");

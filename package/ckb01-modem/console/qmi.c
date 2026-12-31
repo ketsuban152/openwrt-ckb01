@@ -7,6 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 static const guint8 services[] = {3, 2, 11};
+static void sim_auto_check(AirService *s);
 static guint16 u16(const guint8 *p) { return p[0] | (p[1] << 8); }
 GByteArray *air_field(json_object *o, const char *key) {
   json_object *t = NULL;
@@ -144,9 +145,159 @@ static void band_done(AirService *s, json_object *o, gpointer data) {
   (void)data;
   cache_raw(s, "hardware_bands", o);
 }
+static json_object *sim_decoded(AirService *s, const char *cache,
+                                const char *key,
+                                json_object *(*decode)(const char *)) {
+  json_object *raw = NULL, *tlvs = NULL;
+  if (!json_object_object_get_ex(s->cache, cache, &raw) || !raw)
+    return NULL;
+  if (!json_object_object_get_ex(raw, "tlvs", &tlvs) || !tlvs)
+    return NULL;
+  const char *h = air_str(tlvs, key);
+  return *h ? decode(h) : NULL;
+}
+static unsigned sim_active_slot(json_object *slots, unsigned *logical) {
+  json_object *a = NULL;
+  if (!slots || !json_object_object_get_ex(slots, "slots", &a))
+    return 0;
+  for (size_t i = 0; i < json_object_array_length(a); i++) {
+    json_object *x = json_object_array_get_idx(a, i);
+    if (air_int(x, "active")) {
+      if (logical)
+        *logical = air_int(x, "logical");
+      return air_int(x, "physical");
+    }
+  }
+  return 0;
+}
+static gboolean sim_slot_ready(json_object *cards, unsigned slot) {
+  json_object *c = NULL;
+  if (!cards || !json_object_object_get_ex(cards, "cards", &c))
+    return FALSE;
+  for (size_t i = 0; i < json_object_array_length(c); i++) {
+    json_object *card = json_object_array_get_idx(c, i);
+    if (air_int(card, "slot") != (int64_t)slot)
+      continue;
+    json_object *apps = NULL;
+    if (!json_object_object_get_ex(card, "apps", &apps))
+      return FALSE;
+    for (size_t j = 0; j < json_object_array_length(apps); j++)
+      if (air_int(json_object_array_get_idx(apps, j), "state") == 7)
+        return TRUE;
+  }
+  return FALSE;
+}
+static void sim_auto_switch_done(AirService *s, json_object *o, gpointer data) {
+  (void)data;
+  cache_raw(s, "sim_auto_switch", o);
+  if (air_int(o, "ok"))
+    air_sim_refresh(s);
+}
+static void sim_auto_check(AirService *s) {
+  if (strcmp(s->sim_mode, "auto") || !s->control_ready || s->stopping ||
+      s->sim_dir_busy)
+    return;
+  if (air_job_running(s->sim_job) || air_job_running(s->radio_job) ||
+      air_job_running(s->cell_job))
+    return;
+  gint64 now = g_get_monotonic_time();
+  if (s->sim_auto_tried && now - s->sim_auto_tried < 60 * G_USEC_PER_SEC)
+    return;
+  json_object *slots = sim_decoded(s, "sim_slots", "10", sim_slot_status_decode);
+  json_object *cards = sim_decoded(s, "sim", "10", sim_card_status_decode);
+  if (!slots || !cards) {
+    if (slots)
+      json_object_put(slots);
+    if (cards)
+      json_object_put(cards);
+    return;
+  }
+  s->sim_auto_tried = now;
+  unsigned logical = 0;
+  unsigned active = sim_active_slot(slots, &logical);
+  if (active && logical && !sim_slot_ready(cards, active)) {
+    json_object *arr = NULL;
+    json_object_object_get_ex(slots, "slots", &arr);
+    unsigned target = 0;
+    for (size_t i = 0; i < json_object_array_length(arr); i++) {
+      json_object *x = json_object_array_get_idx(arr, i);
+      unsigned p = air_int(x, "physical");
+      if (p == active || !air_int(x, "card_present") ||
+          !sim_slot_ready(cards, p))
+        continue;
+      target = p;
+      break;
+    }
+    if (target) {
+      QmiMessage *q = air_request(s, 11, 0x46);
+      if (q) {
+        add8(q, 1, logical);
+        add32(q, 2, target);
+        air_qcall(s, q, 10, sim_auto_switch_done, NULL);
+      }
+    }
+  }
+  json_object_put(slots);
+  json_object_put(cards);
+}
 static void sim_done(AirService *s, json_object *o, gpointer data) {
   (void)data;
   cache_raw(s, "sim", o);
+  sim_auto_check(s);
+}
+static void sim_slots_done(AirService *s, json_object *o, gpointer data) {
+  (void)data;
+  cache_raw(s, "sim_slots", o);
+  sim_auto_check(s);
+}
+static guint8 sim_session(AirService *s) {
+  json_object *slots = sim_decoded(s, "sim_slots", "10", sim_slot_status_decode);
+  unsigned active = sim_active_slot(slots, NULL);
+  if (slots)
+    json_object_put(slots);
+  return active == 2 ? 7 : 6;
+}
+static QmiMessage *sim_read_record(AirService *s, guint8 session,
+                                   guint16 record) {
+  QmiMessage *q = air_request(s, 11, 0x21);
+  if (q) {
+    guint8 si[2] = {session, 0};
+    guint8 fid[3] = {0x00, 0x2f, 0x00};
+    guint8 rr[4] = {record & 0xff, (guint8)(record >> 8), 0x3f, 0x00};
+    qmi_message_add_raw_tlv(q, 0x01, si, 2, NULL);
+    qmi_message_add_raw_tlv(q, 0x02, fid, 3, NULL);
+    qmi_message_add_raw_tlv(q, 0x03, rr, 4, NULL);
+  }
+  return q;
+}
+static void sim_dir_done2(AirService *s, json_object *o, gpointer data) {
+  (void)data;
+  cache_raw(s, "sim_dir2", o);
+  s->sim_dir_busy = FALSE;
+}
+static void sim_dir_done1(AirService *s, json_object *o, gpointer data) {
+  (void)data;
+  cache_raw(s, "sim_dir1", o);
+  if (air_int(o, "ok"))
+    air_qcall(s, sim_read_record(s, sim_session(s), 2), 8, sim_dir_done2, NULL);
+  else
+    s->sim_dir_busy = FALSE;
+}
+static void sim_dir_start(AirService *s) {
+  if (s->sim_dir_busy || s->stopping)
+    return;
+  QmiMessage *q = sim_read_record(s, sim_session(s), 1);
+  if (!q)
+    return;
+  s->sim_dir_busy = TRUE;
+  air_qcall(s, q, 8, sim_dir_done1, NULL);
+}
+void air_sim_refresh(AirService *s) {
+  if (!s->control_ready || !s->clients[2] || s->stopping)
+    return;
+  air_qcall(s, air_request(s, 11, 0x2f), 8, sim_done, NULL);
+  air_qcall(s, air_request(s, 11, 0x47), 8, sim_slots_done, NULL);
+  sim_dir_start(s);
 }
 static void update_iccid(AirService *s, const char *iccid) {
   g_strlcpy(s->iccid, iccid, sizeof(s->iccid));
@@ -248,6 +399,7 @@ static void allocate_next(AirService *s) {
     add32(u, 1, 1); /* Card-status indications. No change to the SIM. */
     air_qcall(s, u, 8, NULL, NULL);
   }
+  air_sim_refresh(s);
 }
 static void opened(GObject *obj, GAsyncResult *res, gpointer data) {
   AirService *s = data;
@@ -345,5 +497,7 @@ void air_qmi_tick(AirService *s) {
   if (s->cycle % 12 == 0) {
     air_qcall(s, air_request(s, 2, 0x3c), 8, iccid_done, NULL);
     air_qcall(s, air_request(s, 11, 0x2f), 8, sim_done, NULL);
+    air_qcall(s, air_request(s, 11, 0x47), 8, sim_slots_done, NULL);
+    sim_dir_start(s);
   }
 }
