@@ -155,6 +155,21 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("Network List", js)
         self.assertIn("result.networks", js)
 
+    def test_nr_scan_stops_on_progress_and_cancel(self):
+        src = read("package/ckb01-modem/src/cell.c")
+        self.assertIn("SCAN_IDLE_TIMEOUT_US", src)
+        self.assertIn("SCAN_ABORT_GRACE_US", src)
+        self.assertIn("last_progress = now", src)
+        self.assertIn("scan cancelled by request", src)
+        self.assertIn("scan_collect(", src)
+        self.assertIn("final_after_abort", src)
+        self.assertNotIn("scan timed out/cancelled", src)
+        js = read(
+            "package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+            "view/ckb01/cell.js")
+        self.assertIn("Job cancelled", js)
+        self.assertIn("· partial", js)
+
     def test_sms_feature_removed(self):
         self.assertFalse((REPO / "package/ckb01-modem/console/sms.c").exists())
         self.assertFalse((REPO / "package/ckb01-modem/console/store.c").exists())

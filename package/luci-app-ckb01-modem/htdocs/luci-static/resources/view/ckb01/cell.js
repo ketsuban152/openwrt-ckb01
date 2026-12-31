@@ -40,7 +40,7 @@ return view.extend({
    var query=String(filter.value||'').trim().toLowerCase();var list=rows.filter(function(x){return [x.pci,x.arfcn,(x.plmns||[]).join(' '),(x.ncis||[]).join(' ')].join(' ').toLowerCase().indexOf(query)!==-1;});
    list.sort(function(a,b){if(sorter.value==='pci'||sorter.value==='arfcn')return a[sorter.value]-b[sorter.value];return (b.rsrp==null?-Infinity:b.rsrp)-(a.rsrp==null?-Infinity:a.rsrp)||a.arfcn-b.arfcn||a.pci-b.pci;});
    var result=(r||{}).result||{},nets=result.networks||[];
-   scanNote.textContent=r?'Total '+rows.length+' cell'+(rows.length===1?'':'s')+' and '+nets.length+' network'+(nets.length===1?'':'s')+(r.finished_at?' · '+new Date(r.finished_at*1000).toLocaleString():''):'Current serving cell';
+   scanNote.textContent=r?'Total '+rows.length+' cell'+(rows.length===1?'':'s')+' and '+nets.length+' network'+(nets.length===1?'':'s')+(r.state&&r.state!=='complete'?' · partial':'')+(r.finished_at?' · '+new Date(r.finished_at*1000).toLocaleString():''):'Current serving cell';
    var headings=['Status',isLte()?'EARFCN':'NR-ARFCN','PCI','Band','PLMN',isLte()?'ECI':'NCI','RSRP (dBm)'];if(!isLte())headings.push('SCS (kHz)');headings.push('Actions');
    cells.replaceChildren(E('tr',{'class':'tr table-titles'},headings.map(function(x){return E('th',{'class':'th'},x);})));
    list.forEach(function(cell){
@@ -65,7 +65,7 @@ return view.extend({
    var lines=[];lines.push(E('p',{},c.ok?[(lte?'LTE':'NR SA'),c.band?(lte?'B':'n')+c.band:'','PLMN '+c.plmn,(lte?'EARFCN ':'NR-ARFCN ')+c.arfcn,'PCI '+c.pci,(lte?'ECI ':'NCI ')+(c.eci||c.nci||'—'),!lte?'SCS '+(c.scs_khz||'—')+' kHz':'','RSRP '+(c.rsrp==null?'—':c.rsrp)+' dBm'].filter(Boolean).join(' · '):'Reading connection status'));
    var t=l.target||{};lines.push(E('p',{},l.lock_state==='cell'?'Locked to PCI '+t.pci+' / '+t.arfcn:l.lock_state==='unlocked'?'Automatic network selection':s.last_operation&&s.last_operation.clear_accepted?'Automatic network selection':'Reading lock state'));summary.replaceChildren.apply(summary,lines);
    busy=j.state==='queued'||j.state==='running';var phases={temporarily_unlocking:'Temporarily clearing original lock',scanning:'Scanning',restoring_lock:'Restoring and verifying original lock',cancelling_and_restoring:'Cancelling and restoring',starting:'Starting job'};
-   task.textContent=busy?(phases[j.phase]||phases[(s.last_operation||{}).phase]||'Running'):j.state==='failed'?'Job failed: '+((j.result||{}).error||'See details'):j.state==='complete'?'Operation complete':'';
+   task.textContent=busy?(phases[j.phase]||phases[(s.last_operation||{}).phase]||'Running'):j.state==='cancelled'?'Job cancelled'+((j.result||{}).error?': '+j.result.error:''):j.state==='failed'?'Job failed: '+((j.result||{}).error||'See details'):j.state==='complete'?'Operation complete':'';
    actions.forEach(function(b,i){b.disabled=readonly||busy||(i>0&&!c.ok);});cancelButton.disabled=readonly||!busy;recoverButton.disabled=readonly||busy||!(s.recovery||{}).pending;
    if(s.last_scan&&sameMode(s.last_scan))cached[rat()]=s.last_scan;if(!busy&&j.action==='scan'&&sameMode(j)&&Array.isArray((j.result||{}).cells))cached[rat()]=j;
    raw.textContent=JSON.stringify(j,null,2);drawCells();

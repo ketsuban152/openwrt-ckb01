@@ -306,6 +306,108 @@ static bool scan_band_mask(Modem *m, guint8 mask[64], unsigned *band) {
   *band = 0;
   return count > 0;
 }
+#define SCAN_IDLE_TIMEOUT_US (30 * G_USEC_PER_SEC)
+#define SCAN_MAX_TIME_US (120 * G_USEC_PER_SEC)
+#define SCAN_ABORT_GRACE_US (3 * G_USEC_PER_SEC)
+typedef struct {
+  json_object *networks, *indications, *quality, *strength;
+  bool saw_networks, malformed, saw_progress;
+  int status;
+} ScanCollect;
+static void scan_collect_init(ScanCollect *c) {
+  memset(c, 0, sizeof(*c));
+  c->networks = json_object_new_array();
+  c->indications = json_object_new_array();
+  c->status = -1;
+}
+static void scan_collect_free(ScanCollect *c) {
+  if (c->networks)
+    json_object_put(c->networks);
+  if (c->indications)
+    json_object_put(c->indications);
+  if (c->quality)
+    json_object_put(c->quality);
+  if (c->strength)
+    json_object_put(c->strength);
+  memset(c, 0, sizeof(*c));
+}
+static bool scan_collect(Modem *m, unsigned cid, ScanCollect *c) {
+  bool final = false;
+  while (!g_queue_is_empty(&m->indications)) {
+    QmiMessage *ind = g_queue_pop_head(&m->indications);
+    bool match = qmi_message_get_service(ind) == 3 &&
+                 qmi_message_get_message_id(ind) == 0x85 &&
+                 qmi_message_get_client_id(ind) == cid;
+    guint16 n = 0;
+    const guint8 *status = match ? qmi_message_get_raw_tlv(ind, 1, &n) : NULL;
+    if (status && n == 4) {
+      unsigned state = u32(status);
+      c->status = (int)state;
+      c->saw_progress = true;
+      json_object *dec = decode_message(ind, NULL);
+      if (dec)
+        json_object_array_add(c->indications, dec);
+      const guint8 *v = qmi_message_get_raw_tlv(ind, 0x10, &n);
+      if (v) {
+        if (scan_networks_append(c->networks, v, n))
+          c->saw_networks = true;
+        else
+          c->malformed = true;
+      }
+      v = qmi_message_get_raw_tlv(ind, 0x13, &n);
+      if (v) {
+        json_object *a = scan_signal_array(v, n);
+        if (a) {
+          if (c->quality)
+            json_object_put(c->quality);
+          c->quality = a;
+        }
+      }
+      v = qmi_message_get_raw_tlv(ind, 0x14, &n);
+      if (v) {
+        json_object *a = scan_signal_array(v, n);
+        if (a) {
+          if (c->strength)
+            json_object_put(c->strength);
+          c->strength = a;
+        }
+      }
+      if (state != 1) /* 1 is partial; accumulate until a final status */
+        final = true;
+    }
+    qmi_message_unref(ind);
+  }
+  return final;
+}
+static json_object *scan_result(ScanCollect *c, json_object *response,
+                                json_object *abort, unsigned band, bool complete,
+                                const char *error) {
+  json_object *out = complete ? json_object_new_object() : failure(error);
+  if (complete)
+    flag(out, "ok", true);
+  json_object_object_add(out, "cells", json_object_new_array());
+  json_object *networks = c->networks;
+  c->networks = NULL;
+  json_object_object_add(out, "networks", networks);
+  if (c->quality) {
+    json_object_object_add(out, "signal_quality", c->quality);
+    c->quality = NULL;
+  }
+  if (c->strength) {
+    json_object_object_add(out, "signal_strength", c->strength);
+    c->strength = NULL;
+    text(out, "signal_strength_unit", "unknown");
+  }
+  if (c->status >= 0)
+    num(out, "scan_status", c->status);
+  num(out, "band_scope", band);
+  json_object_object_add(out, "response", response);
+  if (abort)
+    json_object_object_add(out, "abort", abort);
+  json_object_object_add(out, "indications", c->indications);
+  c->indications = NULL;
+  return out;
+}
 static json_object *scan(Modem *m) {
   QmiMessage *q = request(m, 3, 0x85, NULL);
   if (!q)
@@ -324,114 +426,87 @@ static json_object *scan(Modem *m) {
   json_object *r = call(m, q);
   if (!good(r))
     return r;
-  json_object *networks = json_object_new_array(),
-             *indications = json_object_new_array(), *quality = NULL,
-             *strength = NULL;
-  bool saw_networks = false, malformed = false;
-  gint64 until = g_get_monotonic_time() + 60000000;
-  while (!modem_stopping && g_get_monotonic_time() < until) {
+  ScanCollect c;
+  scan_collect_init(&c);
+  gint64 started = g_get_monotonic_time(), last_progress = started;
+  bool got_final = false;
+  const char *error = NULL;
+  for (;;) {
     while (g_main_context_iteration(NULL, false)) {
     }
-    while (!g_queue_is_empty(&m->indications)) {
-      QmiMessage *ind = g_queue_pop_head(&m->indications);
-      bool match = qmi_message_get_service(ind) == 3 &&
-                   qmi_message_get_message_id(ind) == 0x85 &&
-                   qmi_message_get_client_id(ind) == cid;
-      guint16 n = 0;
-      const guint8 *status = match ? qmi_message_get_raw_tlv(ind, 1, &n) : NULL;
-      if (status && n == 4) {
-        unsigned state = u32(status);
-        json_object *dec = decode_message(ind, NULL);
-        if (dec)
-          json_object_array_add(indications, dec);
-        const guint8 *v = qmi_message_get_raw_tlv(ind, 0x10, &n);
-        if (v) {
-          if (scan_networks_append(networks, v, n))
-            saw_networks = true;
-          else
-            malformed = true;
-        }
-        v = qmi_message_get_raw_tlv(ind, 0x13, &n);
-        if (v) {
-          json_object *a = scan_signal_array(v, n);
-          if (a) {
-            if (quality)
-              json_object_put(quality);
-            quality = a;
-          }
-        }
-        v = qmi_message_get_raw_tlv(ind, 0x14, &n);
-        if (v) {
-          json_object *a = scan_signal_array(v, n);
-          if (a) {
-            if (strength)
-              json_object_put(strength);
-            strength = a;
-          }
-        }
-        if (state == 1) { /* partial; accumulate the incremental list */
-          qmi_message_unref(ind);
-          continue;
-        }
-        json_object *out;
-        if (state == 0 && saw_networks && !malformed) {
-          out = json_object_new_object();
-          flag(out, "ok", true);
-          json_object_object_add(out, "cells", json_object_new_array());
-          json_object_object_add(out, "networks", networks);
-          networks = NULL;
-          if (quality) {
-            json_object_object_add(out, "signal_quality", quality);
-            quality = NULL;
-          }
-          if (strength) {
-            json_object_object_add(out, "signal_strength", strength);
-            strength = NULL;
-            text(out, "signal_strength_unit", "unknown");
-          }
-        } else {
-          out = failure(state == 0
-                            ? (saw_networks
-                                   ? "truncated/invalid NR scan network list"
-                                   : "NR scan completed without network list")
-                            : "NR scan incomplete or aborted");
-        }
-        num(out, "scan_status", state);
-        num(out, "band_scope", band);
-        json_object_object_add(out, "response", r);
-        json_object *last = decode_message(ind, NULL);
-        if (last)
-          json_object_object_add(out, "indication", last);
-        json_object_object_add(out, "indications", indications);
-        indications = NULL;
-        qmi_message_unref(ind);
-        if (networks)
-          json_object_put(networks);
-        if (quality)
-          json_object_put(quality);
-        if (strength)
-          json_object_put(strength);
-        return out;
-      }
-      qmi_message_unref(ind);
+    bool final = scan_collect(m, cid, &c);
+    gint64 now = g_get_monotonic_time();
+    if (c.saw_progress) {
+      c.saw_progress = false;
+      last_progress = now;
+    }
+    if (final) {
+      got_final = true;
+      if (c.status == 0 && c.saw_networks && !c.malformed)
+        break;
+      error = c.status == 0
+                  ? (c.saw_networks ? "truncated/invalid NR scan network list"
+                                    : "NR scan completed without network list")
+                  : "NR scan incomplete or aborted";
+      break;
+    }
+    if (modem_stopping) {
+      error = "scan cancelled by request";
+      break;
+    }
+    if (now - last_progress >= SCAN_IDLE_TIMEOUT_US) {
+      error = "scan stopped: no progress before timeout; partial results included";
+      break;
+    }
+    if (now - started >= SCAN_MAX_TIME_US) {
+      error = "scan stopped at safety limit; partial results included";
+      break;
     }
     g_usleep(20000);
   }
-  json_object_put(networks);
-  json_object_put(indications);
-  if (quality)
-    json_object_put(quality);
-  if (strength)
-    json_object_put(strength);
-  json_object *out = failure(
-      "scan timed out/cancelled; inspect abort and lock restoration results");
-  json_object_object_add(out, "response", r);
+  if (got_final && c.status == 0 && c.saw_networks && !c.malformed) {
+    json_object *out = scan_result(&c, r, NULL, band, true, NULL);
+    scan_collect_free(&c);
+    return out;
+  }
+  if (got_final) {
+    json_object *out = scan_result(&c, r, NULL, band, false, error);
+    scan_collect_free(&c);
+    return out;
+  }
+  bool cancelled = modem_stopping;
   bool was_shutting_down = m->shutting_down;
   m->shutting_down = was_shutting_down || modem_stopping;
   if (modem_stopping)
     g_cancellable_reset(m->cancel);
-  json_object_object_add(out, "abort", call(m, request(m, 3, 0xc2, NULL)));
+  json_object *abort = call(m, request(m, 3, 0xc2, NULL));
   m->shutting_down = was_shutting_down;
+  gint64 grace_until = g_get_monotonic_time() + SCAN_ABORT_GRACE_US;
+  bool final_after_abort = false;
+  while (g_get_monotonic_time() < grace_until) {
+    while (g_main_context_iteration(NULL, false)) {
+    }
+    if (scan_collect(m, cid, &c)) {
+      final_after_abort = true;
+      break;
+    }
+    g_usleep(20000);
+  }
+  if (!cancelled && !modem_stopping && c.status == 0 && c.saw_networks &&
+      !c.malformed) {
+    json_object *out = scan_result(&c, r, abort, band, true, NULL);
+    scan_collect_free(&c);
+    return out;
+  }
+  if (cancelled || modem_stopping)
+    error = "scan cancelled by request; partial results included";
+  else if (final_after_abort && c.status == 0)
+    error = c.saw_networks ? "truncated/invalid NR scan network list"
+                           : "NR scan completed without network list";
+  else if (final_after_abort)
+    error = "scan incomplete or aborted; partial results included";
+  json_object *out = scan_result(&c, r, abort, band, false, error);
+  scan_collect_free(&c);
   return out;
 }
 static char *boot_id(void) {
