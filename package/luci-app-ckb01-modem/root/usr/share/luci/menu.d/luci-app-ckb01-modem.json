@@ -83,30 +83,6 @@
       ]
     }
   },
-  "admin/modem/sms": {
-    "title": "Air 5 SMS Inbox",
-    "order": 64,
-    "action": {
-      "type": "view",
-      "path": "ckb01/sms"
-    },
-    "depends": {
-      "acl": [
-        "luci-app-ckb01-modem"
-      ]
-    }
-  },
-  "admin/network/ckb01-sms": {
-    "action": {
-      "type": "alias",
-      "path": "admin/modem/sms"
-    },
-    "depends": {
-      "acl": [
-        "luci-app-ckb01-modem"
-      ]
-    }
-  },
   "admin/modem/radio": {
     "title": "Air 5 Mode & Bands",
     "order": 61,

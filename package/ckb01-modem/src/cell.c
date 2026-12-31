@@ -189,83 +189,146 @@ static json_object *serving(Modem *m) {
   return o;
 }
 json_object *cell_serving(Modem *m){return serving(m);}
-/* Actual NAS 0x0085 / TLV17, variable-length NR PCI scan records. */
-json_object *cell_scan_decode(const guint8 *p, size_t n) {
-  json_object *o = json_object_new_object(), *cells = json_object_new_array();
-  size_t i = 1;
-  json_object_object_add(o, "cells", cells);
-  if (!n)
-    goto bad;
-  for (unsigned k = 0; k < p[0]; k++) {
-    if (n - i < 11)
-      goto bad;
-    json_object *c = json_object_new_object(), *plmns = json_object_new_array(),
-                *ncis = json_object_new_array();
-    unsigned pc = u16(p + i + 4), band = u16(p + i + 8);
-    int rsrp = (int16_t)u16(p + i + 6);
-    if (pc > 1007) {
-      json_object_put(c);
-      json_object_put(plmns);
-      json_object_put(ncis);
-      goto bad;
-    }
-    num(c, "arfcn", u32(p + i));
-    num(c, "pci", pc);
-    num(c, "band_enum", band);
-    const char *name=qmi_nas_active_band_get_string(band);if(name&&g_str_has_prefix(name,"nr5g-"))num(c,"band",strtoul(name+5,NULL,10));
-    text(c,"rat","nr");
-    json_object_object_add(c, "rsrp",
-                           rsrp == -255 ? NULL : json_object_new_int(rsrp));
-    json_object_object_add(c, "scs_khz", NULL); /* Never invent neighbor SCS. */
-    unsigned count = p[i + 10];
-    i += 11;
-    json_object_object_add(c, "plmns", plmns);
-    json_object_object_add(c, "ncis", ncis);
-    json_object_array_add(cells, c);
-    if (count > (n - i) / 5)
-      goto bad;
-    for (unsigned j = 0; j < count; j++, i += 5) {
-      char v[10];
-      snprintf(v, sizeof(v), p[i + 4] ? "%03u%03u" : "%03u%02u", u16(p + i),
-               u16(p + i + 2));
-      json_object_array_add(plmns, json_object_new_string(v));
-    }
-    if (i >= n)
-      goto bad;
-    count = p[i++];
-    if (count > (n - i) / 8)
-      goto bad;
-    for (unsigned j = 0; j < count; j++, i += 8) {
-      char v[32];
-      snprintf(v, sizeof(v), "%llu", (unsigned long long)u64(p + i));
-      json_object_array_add(ncis, json_object_new_string(v));
-    }
+/* Actual NAS 0x0085 incremental result list (TLV 0x10): u16 count, then
+ * MCC u16, MNC u16, status u8, RAT u8, PCS u8, description length u8 and
+ * description bytes.  CKB01 returns this list instead of a TLV 0x17 array. */
+static const char *scan_rat_name(unsigned rat) {
+  switch (rat) {
+  case 4:
+    return "gsm";
+  case 5:
+    return "umts";
+  case 8:
+    return "lte";
+  case 9:
+    return "tdscdma";
+  case 12:
+    return "nr";
+  default:
+    return "unknown";
   }
-  if (i != n)
-    goto bad;
+}
+static bool scan_network_seen(json_object *networks, const char *plmn,
+                              unsigned rat) {
+  for (size_t i = 0; i < json_object_array_length(networks); i++) {
+    json_object *n = json_object_array_get_idx(networks, i);
+    if (jint(n, "rat") == (int64_t)rat && !strcmp(jstr(n, "plmn"), plmn))
+      return true;
+  }
+  return false;
+}
+static bool scan_networks_append(json_object *networks, const guint8 *p,
+                                 size_t n) {
+  if (n < 2)
+    return false;
+  unsigned count = u16(p);
+  size_t i = 2;
+  for (unsigned k = 0; k < count; k++) {
+    if (n - i < 8)
+      return false;
+    unsigned mcc = u16(p + i), mnc = u16(p + i + 2), status = p[i + 4],
+             rat = p[i + 5], pcs = p[i + 6], len = p[i + 7];
+    i += 8;
+    if (n - i < len)
+      return false;
+    char plmn[8], desc[128];
+    g_snprintf(plmn, sizeof(plmn), pcs ? "%03u%03u" : "%03u%02u", mcc, mnc);
+    unsigned dl = len < sizeof(desc) - 1 ? len : sizeof(desc) - 1;
+    for (unsigned j = 0; j < dl; j++) {
+      guint8 c = p[i + j];
+      desc[j] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+    }
+    desc[dl] = 0;
+    if (!scan_network_seen(networks, plmn, rat)) {
+      json_object *o = json_object_new_object();
+      num(o, "mcc", mcc);
+      num(o, "mnc", mnc);
+      num(o, "status", status);
+      num(o, "rat", rat);
+      text(o, "rat_name", scan_rat_name(rat));
+      num(o, "pcs", pcs);
+      text(o, "plmn", plmn);
+      text(o, "description", desc);
+      json_object_array_add(networks, o);
+    }
+    i += len;
+  }
+  return i == n;
+}
+json_object *cell_scan_decode(const guint8 *p, size_t n) {
+  json_object *o = json_object_new_object(), *networks = json_object_new_array();
+  json_object_object_add(o, "networks", networks);
+  if (!scan_networks_append(networks, p, n)) {
+    flag(o, "ok", false);
+    text(o, "error", "truncated/invalid NR scan network list");
+    return o;
+  }
   flag(o, "ok", true);
   return o;
-bad:
-  flag(o, "ok", false);
-  text(o, "error", "truncated/invalid NR scan array");
-  return o;
+}
+static json_object *scan_signal_array(const guint8 *p, size_t n) {
+  if (!p || n < 1 || n != 1U + 4U * p[0])
+    return NULL;
+  json_object *a = json_object_new_array();
+  for (unsigned i = 0; i < p[0]; i++)
+    json_object_array_add(a,
+                          json_object_new_int64((int32_t)u32(p + 1 + 4 * i)));
+  return a;
+}
+static bool scan_band_mask(Modem *m, guint8 mask[64], unsigned *band) {
+  memset(mask, 0, 64);
+  const char *requested = getenv("CKB01_SCAN_NR_BAND");
+  unsigned b = requested && *requested ? strtoul(requested, NULL, 10) : 0;
+  if (!b)
+    b = rf_band(m, 12);
+  if (b) {
+    if (b > 512)
+      return false;
+    mask[(b - 1) / 8] |= 1U << ((b - 1) % 8);
+    *band = b;
+    return true;
+  }
+  /* Without a serving band (for example limited service or an empty LuCI
+   * band field), scan every NR band reported by module capability. */
+  json_object *cap = call(m, request(m, 2, 0x45, NULL)), *bands = NULL;
+  unsigned count = 0;
+  if (good(cap) && json_object_object_get_ex(cap, "nr_bands", &bands) &&
+      json_object_is_type(bands, json_type_array)) {
+    for (size_t i = 0; i < json_object_array_length(bands); i++) {
+      int v = json_object_get_int(json_object_array_get_idx(bands, i));
+      if (v > 0 && v <= 512 && !(mask[(v - 1) / 8] & (1U << ((v - 1) % 8)))) {
+        mask[(v - 1) / 8] |= 1U << ((v - 1) % 8);
+        count++;
+      }
+    }
+  }
+  json_object_put(cap);
+  *band = 0;
+  return count > 0;
 }
 static json_object *scan(Modem *m) {
   QmiMessage *q = request(m, 3, 0x85, NULL);
   if (!q)
     return failure("NAS unavailable");
-  guint8 mask[64] = {0};
-  unsigned band=rf_band(m,12);const char *requested=getenv("CKB01_SCAN_NR_BAND");if(requested)band=strtoul(requested,NULL,10);
-  if(!band||band>512){qmi_message_unref(q);return failure("NR band unavailable");}
-  mask[(band-1)/8]|=1U<<((band-1)%8);
-  add8(q, 0x10, 0x10);
-  add32(q, 0x11, 5);
+  guint8 mask[64];
+  unsigned band = 0;
+  if (!scan_band_mask(m, mask, &band)) {
+    qmi_message_unref(q);
+    return failure("NR band unavailable");
+  }
+  add8(q, 0x10, 0x10); /* NR5G */
+  add32(q, 0x11, 0);   /* PLMN scan; scan type 5 is not in the NAS IDL */
+  add8(q, 0x19, 1);    /* incremental network results */
   qmi_message_add_raw_tlv(q, 0x1c, mask, 64, NULL);
   unsigned cid = qmi_message_get_client_id(q);
   json_object *r = call(m, q);
   if (!good(r))
     return r;
-  gint64 until = g_get_monotonic_time() + 30000000;
+  json_object *networks = json_object_new_array(),
+             *indications = json_object_new_array(), *quality = NULL,
+             *strength = NULL;
+  bool saw_networks = false, malformed = false;
+  gint64 until = g_get_monotonic_time() + 60000000;
   while (!modem_stopping && g_get_monotonic_time() < until) {
     while (g_main_context_iteration(NULL, false)) {
     }
@@ -276,23 +339,90 @@ static json_object *scan(Modem *m) {
                    qmi_message_get_client_id(ind) == cid;
       guint16 n = 0;
       const guint8 *status = match ? qmi_message_get_raw_tlv(ind, 1, &n) : NULL;
-      if (status && n == 4 && u32(status) != 1) {
+      if (status && n == 4) {
         unsigned state = u32(status);
-        const guint8 *v = qmi_message_get_raw_tlv(ind, 0x17, &n);
-        json_object *out =
-            state == 0 && v ? cell_scan_decode(v, n)
-                            : failure("NR scan incomplete or no NR cell array");
+        json_object *dec = decode_message(ind, NULL);
+        if (dec)
+          json_object_array_add(indications, dec);
+        const guint8 *v = qmi_message_get_raw_tlv(ind, 0x10, &n);
+        if (v) {
+          if (scan_networks_append(networks, v, n))
+            saw_networks = true;
+          else
+            malformed = true;
+        }
+        v = qmi_message_get_raw_tlv(ind, 0x13, &n);
+        if (v) {
+          json_object *a = scan_signal_array(v, n);
+          if (a) {
+            if (quality)
+              json_object_put(quality);
+            quality = a;
+          }
+        }
+        v = qmi_message_get_raw_tlv(ind, 0x14, &n);
+        if (v) {
+          json_object *a = scan_signal_array(v, n);
+          if (a) {
+            if (strength)
+              json_object_put(strength);
+            strength = a;
+          }
+        }
+        if (state == 1) { /* partial; accumulate the incremental list */
+          qmi_message_unref(ind);
+          continue;
+        }
+        json_object *out;
+        if (state == 0 && saw_networks && !malformed) {
+          out = json_object_new_object();
+          flag(out, "ok", true);
+          json_object_object_add(out, "cells", json_object_new_array());
+          json_object_object_add(out, "networks", networks);
+          networks = NULL;
+          if (quality) {
+            json_object_object_add(out, "signal_quality", quality);
+            quality = NULL;
+          }
+          if (strength) {
+            json_object_object_add(out, "signal_strength", strength);
+            strength = NULL;
+            text(out, "signal_strength_unit", "unknown");
+          }
+        } else {
+          out = failure(state == 0
+                            ? (saw_networks
+                                   ? "truncated/invalid NR scan network list"
+                                   : "NR scan completed without network list")
+                            : "NR scan incomplete or aborted");
+        }
         num(out, "scan_status", state);
         num(out, "band_scope", band);
         json_object_object_add(out, "response", r);
-        json_object_object_add(out, "indication", decode_message(ind, NULL));
+        json_object *last = decode_message(ind, NULL);
+        if (last)
+          json_object_object_add(out, "indication", last);
+        json_object_object_add(out, "indications", indications);
+        indications = NULL;
         qmi_message_unref(ind);
+        if (networks)
+          json_object_put(networks);
+        if (quality)
+          json_object_put(quality);
+        if (strength)
+          json_object_put(strength);
         return out;
       }
       qmi_message_unref(ind);
     }
     g_usleep(20000);
   }
+  json_object_put(networks);
+  json_object_put(indications);
+  if (quality)
+    json_object_put(quality);
+  if (strength)
+    json_object_put(strength);
   json_object *out = failure(
       "scan timed out/cancelled; inspect abort and lock restoration results");
   json_object_object_add(out, "response", r);

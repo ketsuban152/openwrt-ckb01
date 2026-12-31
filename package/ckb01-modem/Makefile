@@ -10,8 +10,8 @@ include $(INCLUDE_DIR)/package.mk
 define Package/ckb01-modem
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Air 5 SDX55 native control, SMS and cellular data
-  DEPENDS:=+libubus +libubox +libblobmsg-json +libsqlite3 +libqmi +libqrtr-glib +libjson-c +qmi-utils +kmod-rmnet +ip-full +jsonfilter +uhttpd +coreutils-timeout
+  TITLE:=Air 5 SDX55 native control and cellular data
+  DEPENDS:=+libubus +libubox +libblobmsg-json +libqmi +libqrtr-glib +libjson-c +qmi-utils +kmod-rmnet +ip-full +jsonfilter +uhttpd +coreutils-timeout
 endef
 
 define Build/Prepare
@@ -28,11 +28,11 @@ define Build/Compile
 		`$(STAGING_DIR_HOST)/bin/pkg-config --libs qmi-glib qrtr-glib json-c`
 	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -D_GNU_SOURCE -Wall -Wextra \
 		-I$(PKG_BUILD_DIR)/src -I$(PKG_BUILD_DIR)/console $(TARGET_CPPFLAGS) \
-		`$(STAGING_DIR_HOST)/bin/pkg-config --cflags qmi-glib qrtr-glib gio-unix-2.0 json-c sqlite3` \
-		$(addprefix $(PKG_BUILD_DIR)/console/,daemon.c qmi.c sms.c store.c wire.c metrics.c vendor/pdu.c vendor/ucs2_to_utf8.c) \
+		`$(STAGING_DIR_HOST)/bin/pkg-config --cflags qmi-glib qrtr-glib gio-unix-2.0 json-c` \
+		$(addprefix $(PKG_BUILD_DIR)/console/,daemon.c qmi.c wire.c metrics.c) \
 		$(addprefix $(PKG_BUILD_DIR)/src/,codec.c discovery.c transport.c) \
 		-o $(PKG_BUILD_DIR)/ckb01-modemd $(TARGET_LDFLAGS) \
-		`$(STAGING_DIR_HOST)/bin/pkg-config --libs qmi-glib qrtr-glib gio-unix-2.0 json-c sqlite3` \
+		`$(STAGING_DIR_HOST)/bin/pkg-config --libs qmi-glib qrtr-glib gio-unix-2.0 json-c` \
 		-lubus -lubox -lblobmsg_json
 	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -D_GNU_SOURCE -Wall -Wextra \
 		$(TARGET_CPPFLAGS) $(PKG_BUILD_DIR)/hb/ckb01-hb.c \
@@ -52,7 +52,6 @@ define Package/ckb01-modem/install
 	$(INSTALL_CONF) ./files/ckb01-console.config $(1)/etc/config/ckb01-console
 	$(INSTALL_BIN) ./files/ckb01-console-init $(1)/etc/init.d/ckb01-console
 	$(INSTALL_DATA) ./files/ckb01-console.keep $(1)/lib/upgrade/keep.d/ckb01-console
-	$(INSTALL_BIN) ./files/ckb01-sms-backup $(1)/usr/sbin/
 	$(LN) ../init.d/ckb01-console $(1)/etc/rc.d/S99ckb01-console
 	$(INSTALL_BIN) ./files/ckb01_qmi.sh $(1)/lib/netifd/proto/
 	$(INSTALL_BIN) ./files/ckb01-update $(1)/lib/netifd/

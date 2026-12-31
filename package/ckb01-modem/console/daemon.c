@@ -55,7 +55,7 @@ AirJob *air_job_new(AirService *s, const char *action) {
     gpointer k, v;
     g_hash_table_iter_init(&it, s->jobs);
     while (g_hash_table_iter_next(&it, &k, &v))
-      if (!air_job_running(v) && v != s->cell_job && v != s->sms_job && v != s->radio_job) {
+      if (!air_job_running(v) && v != s->cell_job && v != s->radio_job) {
         char *dir=g_build_filename(s->state_dir,"ckb01-jobs",NULL),*file=g_build_filename(dir,k,NULL);
         unlink(file);g_free(file);g_free(dir);
         g_hash_table_iter_remove(&it);
@@ -143,10 +143,10 @@ static json_object *job_ack(AirJob *j) {
   air_text(o, "id", j->id);
   return o;
 }
-static json_object *caps(void) {return json_tokener_parse("{\"lock\":{\"lte\":true,\"nsa\":false,\"nr_sa\":true},\"scan\":{\"lte\":true,\"nr_sa\":true},\"sms\":{\"receive\":true,\"send\":true},\"antenna_mapping\":\"unmeasured\"}");}
+static json_object *caps(void) {return json_tokener_parse("{\"lock\":{\"lte\":true,\"nsa\":false,\"nr_sa\":true},\"scan\":{\"lte\":true,\"nr_sa\":true},\"antenna_mapping\":\"unmeasured\"}");}
 
 static char *recovery_path(AirService *s) {
-  char *dir=g_path_get_dirname(s->db_path),*p=g_build_filename(dir,"cell-recovery.json",NULL);g_free(dir);return p;
+  return g_build_filename(s->config_dir,"cell-recovery.json",NULL);
 }
 static json_object *recovery_status(AirService *s) {
   char *path=recovery_path(s), *boot=NULL;json_object *saved=read_json(path);g_free(path);
@@ -156,7 +156,7 @@ static json_object *recovery_status(AirService *s) {
   air_bool(r,"from_this_boot",same);if(saved)json_object_object_add(r,"journal",saved);g_free(boot);return r;
 }
 static char *scs_path(AirService *s) {
-  char *dir=g_path_get_dirname(s->db_path),*p=g_build_filename(dir,"scs-evidence.json",NULL);g_free(dir);return p;
+  return g_build_filename(s->config_dir,"scs-evidence.json",NULL);
 }
 static void scs_add(AirService *s,json_object *record) {
   for(size_t i=0;i<json_object_array_length(s->scs_records);i++) {
@@ -207,7 +207,6 @@ static json_object *snapshot(AirService *s) {
   json_object_object_add(o, "data_session", data);
   air_num(o, "server_time", time(NULL));
   air_text(o, "data_owner", "ckb01-session");
-  air_text(o, "history_mode", s->volatile_history?"volatile":"persistent");
   json_object_object_add(o, "recovery", recovery_status(s));
   return o;
 }
@@ -282,7 +281,7 @@ static gboolean radio_watch(gpointer data) {
 }
 static json_object *radio_start(AirService *s,const char *method,json_object *args) {
  if(!s->control_ready)return air_error("TRANSPORT_OFFLINE","Control transport is not ready");
- if(air_job_running(s->radio_job)||air_job_running(s->cell_job)||air_job_running(s->sms_job))return air_error("BUSY","Another modem operation is running");
+ if(air_job_running(s->radio_job)||air_job_running(s->cell_job))return air_error("BUSY","Another modem operation is running");
  char action[40];g_snprintf(action,sizeof(action),"radio_%s",method);AirJob *j=air_job_new(s,action);s->radio_job=j;
  char *request=g_strdup_printf("%s/ckb01-radio-%s.json",s->state_dir,j->id);GError *e=NULL;
  if(!g_file_set_contents(request,json_object_to_json_string(args),-1,&e)){air_job_finish(j,air_error("PERSIST_FAILED",e?e->message:"Cannot save request"));g_clear_error(&e);g_free(request);return job_ack(j);}
@@ -306,10 +305,8 @@ static gboolean cell_watch(gpointer data) {
     json_object_object_add(j->state, "progress", p);
     job_save(j);
     if (air_int(p, "restoration_pending")) {
-      char *dir = g_path_get_dirname(j->service->db_path),
-           *path = g_build_filename(dir, "cell-recovery.json", NULL);
+      char *path = g_build_filename(j->service->config_dir, "cell-recovery.json", NULL);
       g_file_set_contents(path, json_object_to_json_string(p), -1, NULL);
-      g_free(dir);
       g_free(path);
     }
   } else if (p)
@@ -451,9 +448,6 @@ static int dispatch(struct ubus_context *bus, struct ubus_object *obj,
   free(raw);
   if (!a)
     a = json_object_new_object();
-  const char *iccid = air_str(a, "iccid");
-  if (!*iccid)
-    iccid = s->iccid;
   if (!strcmp(obj->name, "ckb01.modem"))
     o = !strcmp(method, "capabilities") ? caps() : snapshot(s);
   else if(!strcmp(obj->name,"ckb01.radio")) {
@@ -485,73 +479,10 @@ static int dispatch(struct ubus_context *bus, struct ubus_object *obj,
       if ((j == s->cell_job||j==s->radio_job) && j->process) {
         child_term(j);
         o = job_ack(j);
-      } else if (air_job_running(j))
-        o = air_error("NOT_CANCELLABLE",
-                      "SMS transaction cannot be cancelled after transmission; "
-                      "inspect its result");
-      else
+      } else
         o = json_object_get(j->state);
     } else
       o = json_object_get(j->state);
-  } else if (!strcmp(obj->name, "ckb01.sms")) {
-    const char *id = air_str(a, "id");
-    char *end = NULL;
-    int64_t mid = *id ? g_ascii_strtoll(id, &end, 10) : 0;
-    if (!strcmp(method, "conversations"))
-      o = air_store_conversations(&s->store, iccid, air_str(a, "search"), air_int(a, "offset"), air_int(a, "limit"));
-    else if (!strcmp(method, "list"))
-      o = air_store_list(&s->store, iccid, air_str(a, "search"),
-                         air_str(a, "contact"), air_int(a, "offset"),
-                         air_int(a, "limit"));
-    else if (!strcmp(method, "status")) {
-      o = air_store_stats(&s->store, "");
-      air_text(o, "iccid", s->iccid);
-      air_bool(o, "control_ready", s->control_ready);
-      json_object_object_add(o, "transport", json_object_get(s->sms_status));
-      air_bool(o, "busy", s->wms_busy);
-      air_text(o,"history_mode",s->volatile_history?"volatile":"persistent");
-    } else if (!strcmp(method, "mark_read"))
-      o = mid > 0 && end && !*end
-              ? air_store_mark(&s->store, iccid, mid, air_int(a, "read"))
-              : air_error("INVALID_SMS", "Message ID required");
-    else if (!strcmp(method, "delete") && !air_int(a, "remove_sources"))
-      o = mid > 0 && end && !*end
-              ? air_store_delete(&s->store, iccid, mid)
-              : air_error("INVALID_SMS", "Message ID required");
-    else if (!s->control_ready || !s->clients[2])
-      o = air_error("TRANSPORT_OFFLINE", "WMS transport not ready");
-    else if (!*s->iccid || strcmp(iccid, s->iccid))
-      o = air_error("SIM_CHANGED",
-                    "Select the currently inserted SIM for module operations");
-    else if (s->wms_busy)
-      o = air_error("BUSY", "An SMS operation is already running");
-    else if (!strcmp(method, "sync")) {
-      AirJob *j = air_job_new(s, "sms-sync");
-      s->sms_job = j;
-      air_sms_sync(s, j);
-      o = job_ack(j);
-    } else if (!strcmp(method, "send")) {
-      json_object *reserved =
-          air_store_reserve(&s->store, iccid, air_str(a, "request_id"),
-                            air_str(a, "recipient"), air_str(a, "text"));
-      if (!is_ok(reserved) || !air_int(reserved, "new"))
-        o = reserved;
-      else {
-        AirJob *j = air_job_new(s, "sms-send");
-        s->sms_job = j;
-        air_num(j->state, "message_id", air_int(reserved, "id"));
-        air_sms_send(s, j, air_str(a, "recipient"), air_str(a, "text"),
-                     air_int(reserved, "id"));
-        json_object_put(reserved);
-        o = job_ack(j);
-      }
-    } else if (!strcmp(method, "delete") && mid > 0 && end && !*end) {
-      AirJob *j = air_job_new(s, "sms-delete-source");
-      s->sms_job = j;
-      air_sms_remove(s, j, iccid, mid);
-      o = job_ack(j);
-    } else
-      o = air_error("INVALID_SMS", "Unknown SMS operation or message ID");
   }
   if (!o)
     o = air_error("INVALID_REQUEST", "Unknown request");
@@ -571,15 +502,11 @@ static const struct ubus_method modem_methods[] = {
     METHOD("status"), METHOD("metrics"), METHOD("capabilities")};
 static const struct ubus_method cell_methods[] = {
     METHOD("status"), METHOD("job"), METHOD("start")};
-static const struct ubus_method sms_methods[] = {
-    METHOD("status"), METHOD("list"), METHOD("conversations"), METHOD("sync"),
-    METHOD("send"),   METHOD("mark_read"), METHOD("delete")};
 static const struct ubus_method job_methods[] = {METHOD("get"),
                                                  METHOD("cancel")};
 static struct ubus_object_type types[] = {
     UBUS_OBJECT_TYPE("ckb01.modem", modem_methods),
     UBUS_OBJECT_TYPE("ckb01.cell", cell_methods),
-    UBUS_OBJECT_TYPE("ckb01.sms", sms_methods),
     UBUS_OBJECT_TYPE("ckb01.job", job_methods),
     UBUS_OBJECT_TYPE("ckb01.radio",radio_methods)};
 static struct ubus_object objects[] = {
@@ -591,15 +518,11 @@ static struct ubus_object objects[] = {
      .type = &types[1],
      .methods = cell_methods,
      .n_methods = G_N_ELEMENTS(cell_methods)},
-    {.name = "ckb01.sms",
-     .type = &types[2],
-     .methods = sms_methods,
-     .n_methods = G_N_ELEMENTS(sms_methods)},
     {.name = "ckb01.job",
-     .type = &types[3],
+     .type = &types[2],
      .methods = job_methods,
      .n_methods = G_N_ELEMENTS(job_methods)},
-    {.name="ckb01.radio",.type=&types[4],.methods=radio_methods,.n_methods=G_N_ELEMENTS(radio_methods)}};
+    {.name="ckb01.radio",.type=&types[3],.methods=radio_methods,.n_methods=G_N_ELEMENTS(radio_methods)}};
 static void bus_lost(struct ubus_context *c) {
   (void)c;
   service->bus_lost = TRUE;
@@ -677,16 +600,14 @@ int main(int argc, char **argv) {
   umask(0077);
   AirService s = {0};
   service = &s;
-  s.db_path = g_strdup("/etc/ckb01-modem/sms.db");
+  s.config_dir = g_strdup("/etc/ckb01-modem");
   s.cli_path = g_strdup("/usr/sbin/ckb01-modem");
   s.state_dir = g_strdup("/tmp");
-  char *backup_to=NULL,*import_scs=NULL;
+  char *import_scs=NULL;
   GOptionEntry options[] = {
       {"import-scs-proof",0,0,G_OPTION_ARG_FILENAME,&import_scs,"Import a verified historical lock report (no radio write)",NULL},
-      {"backup-to",0,0,G_OPTION_ARG_FILENAME,&backup_to,"Create a consistent SMS snapshot and exit",NULL},
-      {"volatile",0,0,G_OPTION_ARG_NONE,&s.volatile_history,"History is stored in RAM",NULL},
-      {"db", 0, 0, G_OPTION_ARG_FILENAME, &s.db_path,
-       "Persistent SQLite database", NULL},
+      {"config-dir", 0, 0, G_OPTION_ARG_FILENAME, &s.config_dir,
+       "Runtime configuration directory", NULL},
       {"ubus", 0, 0, G_OPTION_ARG_FILENAME, &s.ubus_path, "ubus socket", NULL},
       {"state-dir", 0, 0, G_OPTION_ARG_FILENAME, &s.state_dir,
        "Runtime state directory", NULL},
@@ -701,33 +622,13 @@ int main(int argc, char **argv) {
     g_printerr("%s\n", e->message);
     return 2;
   }
-  char *dir = g_path_get_dirname(s.db_path);
-  g_mkdir_with_parents(dir, 0700);
-  g_free(dir);
-  if (!air_store_open(&s.store, s.db_path)) {
-    g_printerr("SMS database: %s\n",
-               s.store.db ? sqlite3_errmsg(s.store.db) : "open failed");
-    return 1;
-  }
+  g_mkdir_with_parents(s.config_dir, 0700);
   char *scs_file=scs_path(&s);s.scs_records=read_json(scs_file);g_free(scs_file);
   if(!s.scs_records||!json_object_is_type(s.scs_records,json_type_array)){if(s.scs_records)json_object_put(s.scs_records);s.scs_records=json_object_new_array();}
-  if(import_scs){json_object *raw=read_json(import_scs),*proof=air_scs_proof(raw);int rc=air_int(proof,"ok")?0:1;if(!rc)scs_add(&s,proof);g_print("%s\n",json_object_to_json_string(proof));json_object_put(proof);if(raw)json_object_put(raw);air_store_close(&s.store);return rc;}
-  if(backup_to) {
-    json_object *result=air_store_backup(&s.store,backup_to);
-    int rc=is_ok(result)?0:1;g_print("%s\n",json_object_to_json_string(result));
-    json_object_put(result);air_store_close(&s.store);return rc;
-  }
-  /* A crash after a submit is ambiguous. Never turn queued sends into retries.
-   */
-  sqlite3_exec(s.store.db,
-               "UPDATE messages SET state='unknown',error='Management service "
-               "restarted; delivery outcome unknown' WHERE direction='sent' "
-               "AND state IN ('queued','sending')",
-               NULL, NULL, NULL);
+  if(import_scs){json_object *raw=read_json(import_scs),*proof=air_scs_proof(raw);int rc=air_int(proof,"ok")?0:1;if(!rc)scs_add(&s,proof);g_print("%s\n",json_object_to_json_string(proof));json_object_put(proof);if(raw)json_object_put(raw);return rc;}
   s.cache = air_ok();
   s.radio=air_error("TRANSPORT_OFFLINE","Waiting for radio preferences");
   s.cell = air_error("TRANSPORT_OFFLINE", "Waiting for control transport");
-  s.sms_status = air_error("TRANSPORT_OFFLINE", "Waiting for WMS");
   s.jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, job_free);
   jobs_load(&s);
   s.cancel = g_cancellable_new();
@@ -740,6 +641,5 @@ int main(int argc, char **argv) {
   g_main_loop_run(s.loop);
   if (s.bus)
     ubus_free(s.bus);
-  air_store_close(&s.store);
   return 0;
 }

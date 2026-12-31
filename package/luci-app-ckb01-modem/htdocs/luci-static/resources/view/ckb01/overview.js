@@ -10,7 +10,7 @@ return view.extend({
   var banner=E('div',{role:'status'}),grid=E('div',{'class':'air5-grid'}),tables={};
   ['Device & Control Link','SIM & Network','Serving Cell','Data Connection'].forEach(function(k){var t=tables[k]=new widgets.Table();t.setTitle(k);grid.appendChild(t.fieldset);});
   function draw(s){var c=(s.cell||{}).serving||{},sig=s.signal||{},rf=s.rf||{},data=s.data_session||{},v4=data.ipv4||{},v6=data.ipv6||{};
-   banner.replaceChildren(E('p',{},s.control_ready?'SDX55 control link connected · signal sample '+widgets.age(s,sig.observed_at):'Waiting for SDX55 control link; SMS history remains available'));
+   banner.replaceChildren(E('p',{},s.control_ready?'SDX55 control link connected · signal sample '+widgets.age(s,sig.observed_at):'Waiting for SDX55 control link'));
    tables['Device & Control Link'].setData(widgets.rows([['Device','SoftBank Air 5 / OPPO CKB01'],['Modem',s.model||'SDX55'],['Baseband Version',s.revision],['IMEI',s.imei],['Management','Native C / libqmi / QMI14'],['Data Session Owner',s.data_owner]]));
    tables['SIM & Network'].setData(widgets.rows([['ICCID',s.iccid],['PLMN',c.plmn],['Network',c.ok&&c.sa?'5G NR SA':null],['Band',rf.band?'n'+rf.band:null],['Bandwidth',rf.bandwidth_mhz,'MHz'],['RSRP',sig.rsrp,'dBm'],['RSRQ',sig.rsrq,'dB'],['SINR',sig.sinr,'dB']]));
    tables['Serving Cell'].setData(widgets.rows([['NR-ARFCN',c.arfcn],['PCI',c.pci],['NCI',c.nci],['TAC',c.tac],['SCS',c.scs_khz,'kHz'],['Lock State',((s.cell||{}).lock||{}).lock_state],['Sample Age',widgets.age(s,(s.cell||{}).observed_at)]]));

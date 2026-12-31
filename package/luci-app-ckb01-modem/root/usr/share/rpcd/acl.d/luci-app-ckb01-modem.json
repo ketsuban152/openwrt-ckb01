@@ -12,11 +12,6 @@
           "status",
           "job"
         ],
-        "ckb01.sms": [
-          "status",
-          "list",
-          "conversations"
-        ],
         "ckb01.job": [
           "get"
         ],
@@ -34,12 +29,6 @@
         ],
         "ckb01.job": [
           "cancel"
-        ],
-        "ckb01.sms": [
-          "sync",
-          "send",
-          "mark_read",
-          "delete"
         ],
         "ckb01.radio": [
           "apply",

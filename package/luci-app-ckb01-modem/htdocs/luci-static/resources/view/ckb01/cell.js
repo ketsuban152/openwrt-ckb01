@@ -15,12 +15,12 @@ return view.extend({
   var readonly=!L.hasViewPermission(),current=data[0],currentJob=data[1],cached={},busy=false,selectedRat='',selectedBand=0;
   var summary=E('div'),task=E('p',{role:'status'}),selection=E('p'),scanNote=E('p'),raw=E('pre',{style:'white-space:pre-wrap;max-height:25em;overflow:auto'});
   var pci=E('input',{type:'number',min:0,max:1007,placeholder:'PCI 0–1007'}),arfcn=E('input',{type:'number',min:0,max:3279165,placeholder:'32-bit NR-ARFCN'});
-  var band=E('input',{type:'number',min:1,max:512,'aria-label':'NR Band'});
+  var band=E('input',{type:'number',min:1,max:512,'aria-label':'NR Band',placeholder:'NR band (blank = all)'});
   var scs=E('select',{'aria-label':'SCS'},[E('option',{value:''},'Select SCS')].concat([15,30,60,120,240].map(function(v){return E('option',{value:v},v+' kHz');})));
-  var nrFields=E('span',{},['Band n',band,' SCS ',scs]),targetTitle=E('h3'),cells=E('table',{'class':'table'});
+  var nrFields=E('span',{},['Band n',band,' SCS ',scs]),targetTitle=E('h3'),cells=E('table',{'class':'table'}),networks=E('table',{'class':'table'}),netNote=E('p'),netSection=E('section',{'class':'cbi-section',style:'display:none'},[E('h3',{},'Network List'),netNote,networks]);
   var filter=E('input',{type:'search',placeholder:'Filter PCI / ARFCN / PLMN / Cell ID',input:function(){drawCells();}});
   var sorter=E('select',{change:function(){drawCells();}},[E('option',{value:'rsrp'},'By signal strength'),E('option',{value:'arfcn'},'By ARFCN'),E('option',{value:'pci'},'By PCI')]);
-  function rat(){return (current.serving||{}).rat||current.rat||'nr';}
+  function rat(){var r=((current.serving||{}).rat||current.rat);return r==='lte'?'lte':'nr';}
   function isLte(){return rat()==='lte';}
   function sameMode(j){return (j.rat||'nr')===rat();}
   function scan(){return cached[rat()]||null;}
@@ -39,7 +39,8 @@ return view.extend({
    if(c.ok&&!rows.some(function(x){return x.pci===c.pci&&x.arfcn===c.arfcn;}))rows=rows.concat([{ pci:c.pci,arfcn:c.arfcn,band:c.band,plmns:[c.plmn],ncis:[c.nci||c.eci],rsrp:c.rsrp}]);
    var query=String(filter.value||'').trim().toLowerCase();var list=rows.filter(function(x){return [x.pci,x.arfcn,(x.plmns||[]).join(' '),(x.ncis||[]).join(' ')].join(' ').toLowerCase().indexOf(query)!==-1;});
    list.sort(function(a,b){if(sorter.value==='pci'||sorter.value==='arfcn')return a[sorter.value]-b[sorter.value];return (b.rsrp==null?-Infinity:b.rsrp)-(a.rsrp==null?-Infinity:a.rsrp)||a.arfcn-b.arfcn||a.pci-b.pci;});
-   scanNote.textContent=r?'Total '+rows.length+' cells, showing '+list.length+(r.finished_at?' · '+new Date(r.finished_at*1000).toLocaleString():''):'Current serving cell';
+   var result=(r||{}).result||{},nets=result.networks||[];
+   scanNote.textContent=r?'Total '+rows.length+' cell'+(rows.length===1?'':'s')+' and '+nets.length+' network'+(nets.length===1?'':'s')+(r.finished_at?' · '+new Date(r.finished_at*1000).toLocaleString():''):'Current serving cell';
    var headings=['Status',isLte()?'EARFCN':'NR-ARFCN','PCI','Band','PLMN',isLte()?'ECI':'NCI','RSRP (dBm)'];if(!isLte())headings.push('SCS (kHz)');headings.push('Actions');
    cells.replaceChildren(E('tr',{'class':'tr table-titles'},headings.map(function(x){return E('th',{'class':'th'},x);})));
    list.forEach(function(cell){
@@ -47,6 +48,13 @@ return view.extend({
     var e=evidenceFor(cell),values=[[observed?'Serving':'',locked?'Lock Target':''].filter(Boolean).join(' / '),cell.arfcn,cell.pci,cell.band?(isLte()?'B':'n')+cell.band:'—',(cell.plmns||[]).join(', '),(cell.ncis||[]).join(', ')||'—',cell.rsrp==null?'—':cell.rsrp];
     if(!isLte())values.push(e?e.scs_khz:'—');values.push(E('button',{'class':'btn',click:function(){select(cell);}},'Select'));
     cells.appendChild(E('tr',{'class':'tr'},values.map(function(x){return E('td',{'class':'td'},typeof x==='object'?[x]:String(x));})));
+   });
+   var netList=nets.filter(function(n){return [n.plmn,n.rat_name,n.description].join(' ').toLowerCase().indexOf(query)!==-1;});
+   netSection.style.display=nets.length?'':'none';
+   netNote.textContent=nets.length?'Signal strength (raw, unit unknown): '+((result.signal_strength||[]).join(', ')||'—'):'';
+   networks.replaceChildren(E('tr',{'class':'tr table-titles'},['PLMN','RAT','Name','Status'].map(function(x){return E('th',{'class':'th'},x);})));
+   netList.forEach(function(n){
+    networks.appendChild(E('tr',{'class':'tr'},[n.plmn,(n.rat_name||n.rat)||'—',n.description||'—','0x'+('0'+Number(n.status).toString(16)).slice(-2)].map(function(x){return E('td',{'class':'td'},String(x));})));
    });
   }
   function show(s,j){
@@ -58,7 +66,7 @@ return view.extend({
    var t=l.target||{};lines.push(E('p',{},l.lock_state==='cell'?'Locked to PCI '+t.pci+' / '+t.arfcn:l.lock_state==='unlocked'?'Automatic network selection':s.last_operation&&s.last_operation.clear_accepted?'Automatic network selection':'Reading lock state'));summary.replaceChildren.apply(summary,lines);
    busy=j.state==='queued'||j.state==='running';var phases={temporarily_unlocking:'Temporarily clearing original lock',scanning:'Scanning',restoring_lock:'Restoring and verifying original lock',cancelling_and_restoring:'Cancelling and restoring',starting:'Starting job'};
    task.textContent=busy?(phases[j.phase]||phases[(s.last_operation||{}).phase]||'Running'):j.state==='failed'?'Job failed: '+((j.result||{}).error||'See details'):j.state==='complete'?'Operation complete':'';
-   actions.forEach(function(b){b.disabled=readonly||busy||!c.ok;});cancelButton.disabled=readonly||!busy;recoverButton.disabled=readonly||busy||!(s.recovery||{}).pending;
+   actions.forEach(function(b,i){b.disabled=readonly||busy||(i>0&&!c.ok);});cancelButton.disabled=readonly||!busy;recoverButton.disabled=readonly||busy||!(s.recovery||{}).pending;
    if(s.last_scan&&sameMode(s.last_scan))cached[rat()]=s.last_scan;if(!busy&&j.action==='scan'&&sameMode(j)&&Array.isArray((j.result||{}).cells))cached[rat()]=j;
    raw.textContent=JSON.stringify(j,null,2);drawCells();
   }
@@ -72,7 +80,7 @@ return view.extend({
   var actions=[['scan','Scan Cells'],['lock','Lock Target Cell'],['clear','Clear Lock']].map(function(x){return E('button',{'class':'btn cbi-button-action',click:function(){return submit(x[0]);}},x[1]);});
   var cancelButton=E('button',{'class':'btn',click:function(){return cancel(currentJob.id).catch(notify);}},'Cancel Job');
   var recoverButton=E('button',{'class':'btn',click:function(){return submit('recover');}},'Restore Original Config');
-  var root=E('div',{},[E('h2',{},'Cell Scan & Lock'),summary,E('section',{'class':'cbi-section'},[targetTitle,pci,' ',arfcn,' ',nrFields,selection,E('div',{'class':'air5-toolbar'},actions.concat([cancelButton,recoverButton]))]),task,E('section',{'class':'cbi-section'},[E('h3',{},'Cell List'),E('div',{'class':'air5-toolbar'},[filter,sorter]),scanNote,cells]),E('details',{},[E('summary',{},'Job Details'),raw])]);
+  var root=E('div',{},[E('h2',{},'Cell Scan & Lock'),summary,E('section',{'class':'cbi-section'},[targetTitle,pci,' ',arfcn,' ',nrFields,selection,E('div',{'class':'air5-toolbar'},actions.concat([cancelButton,recoverButton]))]),task,E('section',{'class':'cbi-section'},[E('h3',{},'Cell List'),E('div',{'class':'air5-toolbar'},[filter,sorter]),scanNote,cells]),netSection,E('details',{},[E('summary',{},'Job Details'),raw])]);
   show(data[0],data[1]);poll.add(function(){return Promise.all([status(),job()]).then(function(d){show(d[0],d[1]);}).catch(function(e){task.textContent='Status refresh failed: '+e.message;});},5);return root;
  },handleSaveApply:null,handleSave:null,handleReset:null
 });

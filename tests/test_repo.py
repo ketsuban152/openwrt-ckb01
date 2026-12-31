@@ -136,6 +136,44 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("lte-lock PCI ARFCN [PLMN]",
                       read("package/ckb01-modem/src/main.c"))
 
+    def test_luci_nr_scan_decodes_incremental_network_list(self):
+        src = read("package/ckb01-modem/src/cell.c")
+        self.assertIn("add32(q, 0x11, 0);", src)
+        self.assertIn("add8(q, 0x19, 1);", src)
+        self.assertIn("qmi_message_get_raw_tlv(ind, 0x10, &n)", src)
+        self.assertNotIn("qmi_message_get_raw_tlv(ind, 0x17", src)
+        self.assertIn("scan_networks_append", src)
+        self.assertIn('json_object_object_add(out, "cells", json_object_new_array())', src)
+        self.assertIn('json_object_object_add(out, "networks", networks)', src)
+        self.assertIn("scan every NR band reported by module capability", src)
+        js = read(
+            "package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+            "view/ckb01/cell.js")
+        self.assertIn("return r==='lte'?'lte':'nr';", js)
+        self.assertIn("b.disabled=readonly||busy||(i>0&&!c.ok)", js)
+        self.assertIn("Network List", js)
+        self.assertIn("result.networks", js)
+
+    def test_sms_feature_removed(self):
+        self.assertFalse((REPO / "package/ckb01-modem/console/sms.c").exists())
+        self.assertFalse((REPO / "package/ckb01-modem/console/store.c").exists())
+        self.assertFalse(
+            (REPO / "package/luci-app-ckb01-modem/htdocs/luci-static/resources/"
+                    "view/ckb01/sms.js").exists())
+        for rel in (
+            "package/ckb01-modem/Makefile",
+            "package/luci-app-ckb01-modem/Makefile",
+            "package/luci-app-ckb01-modem/root/usr/share/luci/menu.d/"
+            "luci-app-ckb01-modem.json",
+            "package/luci-app-ckb01-modem/root/usr/share/rpcd/acl.d/"
+            "luci-app-ckb01-modem.json",
+            "package/luci-app-ckb01-modem/htdocs/luci-static/resources/ckb01/"
+            "api.js",
+            "package/ckb01-modem/files/ckb01-console-init",
+        ):
+            self.assertNotIn("sms", read(rel).lower(), rel)
+        self.assertNotIn("libsqlite3", read("package/ckb01-modem/Makefile"))
+
     def test_cellular_apn_authentication(self):
         proto = read("package/ckb01-modem/files/ckb01_qmi.sh")
         for option in ("auth", "username", "password"):
