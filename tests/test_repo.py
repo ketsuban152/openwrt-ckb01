@@ -128,6 +128,14 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("network.cellular.proto='ckb01_qmi'", n)
         self.assertIn("flow_offloading_hw", n)
 
+    def test_lte_cell_lock_in_limited_service(self):
+        src = read("package/ckb01-modem/src/lte_cell.c")
+        self.assertIn("static json_object *measure_lte", src)
+        self.assertIn("cell_serving() is unavailable", src)
+        self.assertIn("valid_plmn(argv[3])", src)
+        self.assertIn("lte-lock PCI ARFCN [PLMN]",
+                      read("package/ckb01-modem/src/main.c"))
+
     def test_cellular_apn_authentication(self):
         proto = read("package/ckb01-modem/files/ckb01_qmi.sh")
         for option in ("auth", "username", "password"):

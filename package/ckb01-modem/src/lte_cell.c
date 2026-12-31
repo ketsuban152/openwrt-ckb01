@@ -38,6 +38,19 @@ static GByteArray *field(json_object *o, const char *key) {
   json_object_object_get_ex(o, "tlvs", &t);
   return hex_decode(jstr(t, key), NULL);
 }
+static unsigned lte_band(unsigned f) {
+  if (f <= 599)
+    return 1;
+  if (f >= 1200 && f <= 1949)
+    return 3;
+  if (f >= 3450 && f <= 3799)
+    return 8;
+  if (f >= 39650 && f <= 41589)
+    return 41;
+  if (f >= 41590 && f <= 43589)
+    return 42;
+  return 0;
+}
 static void plmn(char out[8], const guint8 *p) {
   unsigned d[] = {p[0] & 15, p[0] >> 4, p[1] & 15,
                   p[2] & 15, p[2] >> 4, p[1] >> 4};
@@ -103,6 +116,39 @@ json_object *cell_lte_decode(const guint8 *p, size_t n) {
   json_object_object_add(o, "cells", cells);
   return o;
 }
+/* NAS Get Cell Location Info also reports the camped LTE cell while the
+ * modem is in limited service (not registered).  LTE cell lock/scan must not
+ * depend on the registered-service check in cell_serving(). */
+static json_object *measure_lte(Modem *m, json_object **raw_out) {
+  json_object *raw = call(m, request(m, 3, 0x43, NULL));
+  GByteArray *b = field(raw, "13");
+  json_object *o = b && b->len ? cell_lte_decode(b->data, b->len) : NULL;
+  if (!o)
+    o = failure("LTE measurements unavailable");
+  if (good(o)) {
+    json_object *serving = NULL, *cells = NULL;
+    if (json_object_object_get_ex(o, "serving", &serving)) {
+      unsigned band = lte_band((unsigned)jint(serving, "arfcn"));
+      if (band)
+        num(serving, "band", band);
+    }
+    if (json_object_object_get_ex(o, "cells", &cells)) {
+      for (size_t i = 0; i < json_object_array_length(cells); i++) {
+        json_object *c = json_object_array_get_idx(cells, i);
+        unsigned band = lte_band((unsigned)jint(c, "arfcn"));
+        if (band)
+          num(c, "band", band);
+      }
+    }
+  }
+  if (b)
+    g_byte_array_unref(b);
+  if (raw_out)
+    *raw_out = raw;
+  else
+    json_object_put(raw);
+  return o;
+}
 json_object *cell_lte_query(Modem *m) {
   json_object *o = call(m, request(m, 3, 0xd7, NULL));
   GByteArray *b = field(o, "10");
@@ -157,7 +203,11 @@ static json_object *apply(Modem *m, GByteArray *b, json_object *expected,
       if (s) {
         json_object_put(s);
       }
-      s = cell_serving(m);
+      s = NULL;
+      json_object *meas = measure_lte(m, NULL), *serving = NULL;
+      if (good(meas) && json_object_object_get_ex(meas, "serving", &serving))
+        s = json_object_get(serving);
+      json_object_put(meas);
       bool same = good(s) && !strcmp(jstr(s, "rat"), "lte") &&
                   jint(s, "pci") == jint(expected, "pci") &&
                   jint(s, "arfcn") == jint(expected, "arfcn") &&
@@ -191,36 +241,37 @@ json_object *cell_lte_recover(Modem *m, json_object *saved) {
   bool old = m->shutting_down;
   m->shutting_down = true;
   g_cancellable_reset(m->cancel);
-  json_object *o = apply(m, b, s, 60000000);
+  json_object *o = apply(m, b, good(s) ? s : NULL, 60000000);
   m->shutting_down = old;
   g_byte_array_unref(b);
   return o;
 }
+static bool valid_plmn(const char *p) {
+  size_t n = p ? strlen(p) : 0;
+  if (n != 5 && n != 6)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (p[i] < '0' || p[i] > '9')
+      return false;
+  return true;
+}
 json_object *cell_lte_control(Modem *m, int argc, char **argv) {
   bool scan = argc == 1 && !strcmp(argv[0], "lte-scan"),
        clear = argc == 1 && !strcmp(argv[0], "lte-clear"),
-       lock = argc == 3 && !strcmp(argv[0], "lte-lock");
+       lock = (argc == 3 || argc == 4) && !strcmp(argv[0], "lte-lock");
   if (!scan && !clear && !lock)
     return failure("Invalid LTE cell command");
+  if (lock && argc == 4 && !valid_plmn(argv[3]))
+    return failure("Invalid LTE PLMN");
   int fd = modem_radio_lock(CKB01_CELL_LOCK, 0);
   if (fd < 0)
     return failure("Radio operation already running");
-  json_object *s = cell_serving(m), *o = NULL;
-  if (!good(s) || strcmp(jstr(s, "rat"), "lte")) {
-    o = failure("Connection changed; refresh cell status");
-    goto done;
-  }
+  json_object *s = measure_lte(m, NULL), *o = NULL;
   if (scan) {
-    json_object *raw = call(m, request(m, 3, 0x43, NULL));
-    GByteArray *b = field(raw, "13");
-    o = b ? cell_lte_decode(b->data, b->len)
-          : failure("LTE measurements unavailable");
-    if (b)
-      g_byte_array_unref(b);
-    json_object *rows = NULL;
-    json_object_object_get_ex(o, "cells", &rows);
-    for (size_t i = 0; i < json_object_array_length(rows); i++)
-      num(json_object_array_get_idx(rows, i), "band", jint(s, "band"));
+    json_object_put(s);
+    json_object *raw = NULL;
+    s = measure_lte(m, &raw);
+    o = json_object_get(s);
     json_object_object_add(o, "response", raw);
     text(o, "operation", "scan");
     text(o, "rat", "lte");
@@ -271,7 +322,18 @@ json_object *cell_lte_control(Modem *m, int argc, char **argv) {
   json_object *target = json_object_new_object();
   num(target, "pci", pci);
   num(target, "arfcn", earfcn);
-  text(target, "plmn", jstr(s, "plmn"));
+  char plmn_buf[8] = "";
+  if (argc == 4) {
+    g_strlcpy(plmn_buf, argv[3], sizeof(plmn_buf));
+  } else {
+    /* In limited service cell_serving() is unavailable; omit PLMN so the
+     * physical-cell lock can verify PCI+EARFCN across PLMN fallback. */
+    json_object *reg = cell_serving(m);
+    if (good(reg))
+      g_strlcpy(plmn_buf, jstr(reg, "plmn"), sizeof(plmn_buf));
+    json_object_put(reg);
+  }
+  text(target, "plmn", plmn_buf);
   const char *eci = getenv("CKB01_EXPECTED_ECI");
   if (eci)
     text(target, "eci", eci);
@@ -284,7 +346,7 @@ json_object *cell_lte_control(Modem *m, int argc, char **argv) {
     bool shut = m->shutting_down;
     m->shutting_down = true;
     g_cancellable_reset(m->cancel);
-    json_object *rollback = apply(m, old, s, 60000000);
+    json_object *rollback = apply(m, old, good(s) ? s : NULL, 60000000);
     m->shutting_down = shut;
     flag(o, "restoration_pending", !good(rollback));
     json_object_object_add(o, "rollback", rollback);

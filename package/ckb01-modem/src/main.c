@@ -14,6 +14,7 @@ static void usage(void) {
           "ENDPOINT [AUTH USERNAME PASSWORD]\n"
           "ckb01-modem decode SERVICE BODY_HEX"
           "\nckb01-modem [--device qrtr] cell status|scan|clear|lock PCI ARFCN SCS_KHZ BAND\n"
+          "ckb01-modem [--device qrtr] cell lte-scan|lte-clear|lte-lock PCI ARFCN [PLMN]\n"
           "ckb01-modem radio-policy status|apply FILE|restore FILE|defaults FILE|boot|recover\n"
           "CKB01_BACKUP_DIR must refer to a USB directory for profile operations.\n");
 }
